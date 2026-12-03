@@ -102,9 +102,18 @@ All facts below were established with the probes in `probes/` against `agy` 1.5.
 - Turns occasionally take 40s+ on high-effort models; give clients a ≥420s timeout.
 - Multimodal/image inputs are not forwarded.
 
-## Disclaimer
+## Disclaimer & compliance
 
-This is an unofficial, personal-use community tool. It uses only officially documented interfaces of the Antigravity CLI (`agy acp`, ACP v1, `agy models`, headless `-p`), runs on your own machine with your own logged-in account, and binds to loopback only. It is not affiliated with or endorsed by Google. Don't use it to serve other people or resell access — that's between you and the Antigravity ToS.
+This is an unofficial, personal-use community tool. It is not affiliated with or endorsed by Google.
+
+Google's updated Antigravity terms of service (2026-12-01, following the account-ban controversy) explicitly allow calling the unmodified Antigravity harness from third-party interfaces, and their developer advocate summarized the rules for using Antigravity from other tools as:
+
+> - Should not modify the harness or binary
+> - Only use ACP or headless CLI -p method
+> - Cannot use internal APIs
+> - Do not pool quota across accounts
+
+This bridge follows exactly that: it spawns the unmodified `agy acp` binary, speaks only ACP v1 (JSON-RPC) plus the documented `mcpServers` session parameter, never touches or extracts OAuth credentials, and binds to loopback for a single user. Do **not** use it to serve other people or resell access. If you want Google's own words: <https://antigravity.google/terms>.
 
 ## License
 
