@@ -1,10 +1,8 @@
-"""End-to-end acceptance test for the ACP bridge (default port 8790).
+"""End-to-end acceptance test for the ACP bridge (v2, port 8790).
 
-Run with any Python that has the OpenAI SDK installed; the bridge must
-already be listening:
+Run with the DeepTutor venv (it has the OpenAI SDK):
 
-    python -u test_e2e.py
-    BRIDGE_BASE=http://127.0.0.1:8787/v1 python -u test_e2e.py
+    E:\\DeepTutor\\.venv\\Scripts\\python.exe E:\\DeepTutor\\atg-bridge\\v2\\test_e2e.py
 
 Covers:
   1. plain chat, no tools            -> non-empty answer
@@ -27,6 +25,21 @@ Covers:
                                         classifier and of the HTTP mapping, plus a
                                         proof that the SSE path commits no headers
                                         before it knows the turn is clean
+  8. image passthrough (blocking)    -> text + `image_url` data URL with a green
+                                        PNG; the answer must name the colour
+  9. image passthrough (streaming)   -> the same request over SSE
+ 10. image over-limit                -> 5 images: 4 travel, the bridge log says
+                                        "keeping 4 of 5" and the text carries
+                                        [还有 N 张图片超限未转发]
+ 11. incremental + image             -> turn 1 carries the image, turn 2 is plain
+                                        text, still incremental, still knows the
+                                        colour (the image lives in the context)
+ 12. byte wall + image               -> ~150k chars of history WITH a green image:
+                                        the guard compresses the text, the image
+                                        still reaches the model, no truncation
+ 13. image part unit checks          -> remote URL is never fetched, oversize and
+                                        over-count handling, and the parse is
+                                        read-only (digests must not shift)
 
 The real model occasionally forgets to call a tool, so the tool prompt escalates
 over up to three attempts before the test gives up.
@@ -34,11 +47,14 @@ over up to three attempts before the test gives up.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
+import struct
 import sys
 import time
+import zlib
 
 from openai import OpenAI
 
@@ -54,15 +70,73 @@ FILLER_SENTENCE = "这是一段用于占满上下文窗口的历史填充内容�
 MARKER = "MARKER-TAIL-9Q7"
 #: agy's own truncation marker, must never reach the model's answer.
 TRUNC_BADGES = ("<truncated", "被截断", "截断")
+#: The colour the test PNG really is, in the words the model may use for it.
+GREEN_WORDS = ("绿", "green")
+RED_WORDS = ("红", "red")
+
+
+# --------------------------------------------------------------------------- #
+# hand-built PNG (struct + zlib, no PIL) + OpenAI image parts
+# --------------------------------------------------------------------------- #
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + tag
+        + data
+        + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    )
+
+
+def make_png(width: int, height: int, rgb: tuple[int, int, int],
+             noise: int = 0, seed: int = 7) -> bytes:
+    """Truecolour PNG of one flat colour, built by hand.
+
+    Identical construction to probes/acp_probe4.py (that probe proved agy reads
+    it): IHDR(8-bit RGB, filter 0) + IDAT + IEND. `noise` makes the IDAT
+    incompressible when a genuinely large image is wanted.
+    """
+    import random as _random
+
+    rnd = _random.Random(seed)
+    raw = bytearray()
+    for _y in range(height):
+        raw.append(0)  # filter type 0 for this scanline
+        if noise <= 0:
+            raw.extend(bytes(rgb) * width)
+        else:
+            for _x in range(width):
+                raw.extend(bytes(max(0, min(255, c + rnd.randint(-noise, noise))) for c in rgb))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def image_data_url(png: bytes, mime: str = "image/png") -> str:
+    return "data:%s;base64,%s" % (mime, base64.b64encode(png).decode("ascii"))
+
+
+def green_image_part(width: int = 64) -> dict:
+    url = image_data_url(make_png(width, width, (0, 160, 70)))
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def red_image_part(width: int = 64) -> dict:
+    url = image_data_url(make_png(width, width, (200, 30, 30)))
+    return {"type": "image_url", "image_url": {"url": url}}
 
 
 def resolve_log_path() -> str:
     """The bridge's log file.
 
-    Order matters: `E2E_LOG` (explicit), then `DT_LOG_DIR` (what a launcher
-    typically sets), then the bridge's own default `<repo>/logs`. Point
-    `E2E_LOG` at it explicitly if you run the bridge with a custom
-    `DT_LOG_DIR` from another shell.
+    Order matters: `DT_LOG_DIR` (what the launcher sets) first, then the
+    documented production location, and only then `atg-bridge\\logs` - that last
+    one is the fallback the bridge itself uses when nothing is configured, and a
+    stray file can exist there. Point `E2E_LOG` at it explicitly if you run the
+    bridge with a custom `DT_LOG_DIR` from another shell.
     """
     candidates = [
         os.environ.get("E2E_LOG") or "",
@@ -411,7 +485,8 @@ def scenario_incremental() -> None:
 
 
 def _last_line(segment: str) -> str:
-    keys = ("incremental", "reflatten", "system prompt changed", "prompt compressed")
+    keys = ("incremental", "reflatten", "system prompt changed", "prompt compressed",
+            "image", "images")
     lines = [ln.strip() for ln in segment.splitlines() if any(k in ln for k in keys)]
     return lines[-1] if lines else "<no bridge log line>"
 
@@ -571,6 +646,226 @@ def scenario_verification_unit() -> None:
     check("中间部分历史已省略" in prompt, "step7: dropped middle is marked")
 
 
+# --------------------------------------------------------------------------- #
+# STEP 8-13: the image channel (2026-12-04)
+# --------------------------------------------------------------------------- #
+
+def says_colour(text: str, words: tuple[str, ...]) -> bool:
+    lowered = (text or "").lower()
+    return any(word in lowered for word in words)
+
+
+def scenario_vision_blocking() -> None:
+    line("STEP 8  image passthrough (non-streaming): a green PNG must be seen")
+    client = make_client()
+    png = make_png(64, 64, (0, 160, 70))
+    print("  png=%d bytes (hand-built, 64x64 RGB)" % len(png))
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "这张图是什么颜色？只答颜色名。"},
+        green_image_part(),
+    ]}]
+    mark = log_size()
+    started = time.time()
+    answer = ask_text(client, messages)
+    segment = log_since(mark)
+    print("  answer=%r (%.1fs)" % (answer[:200], time.time() - started))
+    print("  bridge log: %s" % segment.strip().replace("\n", " | ")[:500])
+    check(bool(answer), "step8: answered")
+    check(says_colour(answer, GREEN_WORDS), "step8: answer names the colour green", answer[:120])
+    check("images: 1 parts" in segment,
+          "step8: bridge delivered exactly 1 image part (bridge log)", _last_line(segment))
+    check("images dropped" not in segment and "image limit" not in segment,
+          "step8: no image was dropped or capped")
+
+
+def scenario_vision_streaming() -> None:
+    line("STEP 9  image passthrough (streaming / SSE): the same green PNG")
+    client = make_client()
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "这张图是什么颜色？只答颜色名。"},
+        green_image_part(),
+    ]}]
+    mark = log_size()
+    started = time.time()
+    text, calls, finish = stream_turn(client, messages, None)
+    segment = log_since(mark)
+    print("  finish=%s calls=%d answer=%r (%.1fs)"
+          % (finish, len(calls), text[:200], time.time() - started))
+    print("  bridge log: %s" % segment.strip().replace("\n", " | ")[:500])
+    check(bool(text), "step9: streamed answer is non-empty")
+    check(says_colour(text, GREEN_WORDS), "step9: answer names the colour green", text[:120])
+    check("images: 1 parts" in segment,
+          "step9: bridge delivered exactly 1 image part (bridge log)", _last_line(segment))
+    check(finish == "stop", "step9: finish_reason=stop", finish or "")
+
+
+def scenario_images_over_limit() -> None:
+    line("STEP 10  image over-limit: 5 images -> 4 forwarded + a marker in the text")
+    client = make_client()
+    content = [{"type": "text", "text": (
+        "只回答两件事，不要其他内容。"
+        "(1) 你收到的第一张图片是什么颜色（只答颜色名）。"
+        "(2) 如果上文出现形如 [还有 N 张图片超限未转发] 的提示，把它原样抄出来；没有就写 NONE。"
+    )}]
+    for _ in range(4):
+        content.append(green_image_part())
+    content.append(red_image_part())  # the 5th must never reach the model
+    messages = [{"role": "user", "content": content}]
+    mark = log_size()
+    started = time.time()
+    answer = ask_text(client, messages)
+    segment = log_since(mark)
+    print("  answer=%r (%.1fs)" % (answer[:300], time.time() - started))
+    print("  bridge log: %s" % segment.strip().replace("\n", " | ")[:700])
+    check(says_colour(answer, GREEN_WORDS),
+          "step10: the FIRST (kept) image is green", answer[:160])
+    check("超限未转发" in answer,
+          "step10: the over-limit marker reached the model", answer[:200])
+    check("image limit: keeping 4 of 5" in segment,
+          "step10: bridge kept 4 of 5 (bridge log)", _last_line(segment))
+    check("images: 4 parts" in segment,
+          "step10: exactly 4 image parts were delivered (bridge log)", _last_line(segment))
+
+
+def scenario_incremental_with_image() -> None:
+    line("STEP 11  incremental delivery after an image turn (text-only second turn)")
+    client = make_client()
+    history: list[dict] = [{"role": "user", "content": [
+        {"type": "text", "text": "这张图是什么颜色？只答颜色名。"},
+        green_image_part(),
+    ]}]
+    mark = log_size()
+    answer1 = ask_text(client, history)
+    segment1 = log_since(mark)
+    print("  Q1 answer=%r" % answer1[:200])
+    print("  Q1 bridge log: %s" % segment1.strip().replace("\n", " | ")[:400])
+    check(says_colour(answer1, GREEN_WORDS), "step11: Q1 saw the green image", answer1[:120])
+    check("images: 1 parts" in segment1,
+          "step11: Q1 delivered 1 image part", _last_line(segment1))
+
+    history.append({"role": "assistant", "content": answer1})
+    history.append({"role": "user", "content": "我刚才给你看的那张图片是什么颜色？只答颜色名。"})
+    mark2 = log_size()
+    answer2 = ask_text(client, history)
+    segment2 = log_since(mark2)
+    print("  Q2 answer=%r" % answer2[:200])
+    print("  Q2 bridge log: %s" % segment2.strip().replace("\n", " | ")[:500])
+    check("incremental delta=" in segment2,
+          "step11: Q2 took the incremental path (bridge log)", _last_line(segment2))
+    check("images: 0 parts" in segment2,
+          "step11: Q2 re-sent no image (the first one lives in the context)",
+          _last_line(segment2))
+    check(says_colour(answer2, GREEN_WORDS),
+          "step11: Q2 still knows the colour from the earlier image", answer2[:120])
+
+
+def scenario_byte_wall_with_image() -> None:
+    line("STEP 12  byte wall + image: ~150k chars of history + one green PNG")
+    client = make_client()
+    history = filler_history(25, 6000)  # ~150k chars, over agy's text wall
+    history.append({"role": "user", "content": [
+        {"type": "text", "text": "请复述 %s，并告诉我随附图片的颜色（中文回答）。" % MARKER},
+        green_image_part(),
+    ]})
+    print("  history msgs=%d text bytes=%d" % (len(history), prompt_bytes(history)))
+    mark = log_size()
+    started = time.time()
+    answer = ask_text(client, history)
+    segment = log_since(mark)
+    print("  answer=%r (%.1fs)" % (answer[:300], time.time() - started))
+    print("  bridge log: %s" % segment.strip().replace("\n", " | ")[:700])
+    check("prompt compressed" in segment,
+          "step12: the text guard compressed the prompt (bridge log)", _last_line(segment))
+    check("images: 1 parts" in segment,
+          "step12: the image survived the compressed path (bridge log)", _last_line(segment))
+    check_clean_answer("step12", answer, MARKER)
+    check(says_colour(answer, GREEN_WORDS),
+          "step12: the image still reached the model after compression", answer[:200])
+
+
+def scenario_image_unit() -> None:
+    """Offline checks of the parsing/limiting rules (bridge2 imported in-process)."""
+    line("STEP 13  image part: unit-level checks (no HTTP, no model)")
+    if V2_DIR not in sys.path:
+        sys.path.insert(0, V2_DIR)
+    if not os.environ.get("DT_LOG_DIR"):
+        os.environ["DT_LOG_DIR"] = os.environ.get("TEMP") or os.environ.get("TMP") or "."
+    try:
+        import bridge2
+    except Exception as exc:  # noqa: BLE001
+        check(False, "step13: import bridge2", repr(exc))
+        return
+
+    png = make_png(64, 64, (0, 160, 70))
+    url = image_data_url(png)
+    msg = {"role": "user", "content": [
+        {"type": "text", "text": "看这张图"},
+        {"type": "image_url", "image_url": {"url": url}},
+    ]}
+    digest_before = bridge2.message_digest(msg)
+    parts, notices = bridge2.plan_images([msg], "step13")
+    digest_after = bridge2.message_digest(msg)
+    check(len(parts) == 1, "step13: one data-URL image -> one part", str(len(parts)))
+    check(parts and parts[0]["type"] == "image"
+          and parts[0]["mimeType"] == "image/png"
+          and parts[0]["data"] == base64.b64encode(png).decode("ascii"),
+          "step13: part is the probe-verified ACP shape "
+          '{"type":"image","data":<b64>,"mimeType":"image/png"}',
+          json.dumps({k: (v[:16] + "..." if isinstance(v, str) and len(v) > 16 else v)
+                      for k, v in (parts[0] if parts else {}).items()}, ensure_ascii=False))
+    check(digest_before == digest_after,
+          "step13: parsing is read-only (digest unchanged)", "%s -> %s" % (digest_before, digest_after))
+
+    # remote URL: never fetched, explicit marker in the flattened text
+    remote = {"role": "user", "content": [
+        {"type": "text", "text": "这张远程图呢"},
+        {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}},
+    ]}
+    remote_parts, _ = bridge2.plan_images([remote], "step13")
+    flat = bridge2.flatten_messages([remote])
+    check(not remote_parts, "step13: a remote URL yields no image part", str(len(remote_parts)))
+    check("[图片未转发：远程 URL]" in flat,
+          "step13: remote URL is marked in the flattened text", flat[:120].replace("\n", "|"))
+
+    # over count
+    five = [{"role": "user", "content": [green_image_part() for _ in range(5)]}]
+    kept, notes = bridge2.plan_images(five, "step13")
+    check(len(kept) == bridge2.MAX_IMAGES_PER_REQUEST,
+          "step13: 5 images -> %d parts" % bridge2.MAX_IMAGES_PER_REQUEST, str(len(kept)))
+    check(any("超限未转发" in n for n in notes),
+          "step13: over-limit notice produced", " | ".join(notes))
+
+    # oversize (base64 length above the cap)
+    big_b64 = "A" * (bridge2.MAX_IMAGE_BYTES + 8)
+    huge = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + big_b64}},
+    ]}]
+    huge_parts, huge_notes = bridge2.plan_images(huge, "step13")
+    check(not huge_parts, "step13: an oversize image is dropped", str(len(huge_parts)))
+    check(any("MB" in n for n in huge_notes),
+          "step13: oversize notice carries the size", " | ".join(huge_notes))
+
+    # a message that is ONLY an image still renders a text block
+    only_img = {"role": "user", "content": [green_image_part()]}
+    block = bridge2._render_block(only_img) or ""
+    check("[图片]" in block, "step13: image-only message still renders a block", block[:80])
+
+    # the byte guard stays text-only on this build (probe4 measured that images
+    # are not charged to agy's wall)
+    check(bridge2.IMAGES_COUNT_TOWARD_BYTE_WALL is False,
+          "step13: budget is text-only (probe4 conclusion)", 
+          str(bridge2.IMAGES_COUNT_TOWARD_BYTE_WALL))
+    wall = filler_history(25, 6000) + [{"role": "user", "content": [
+        {"type": "text", "text": "请复述 %s" % MARKER}, green_image_part()]}]
+    prompt, _dropped, kept_msgs = bridge2.build_budgeted_prompt(wall, False)
+    check(len(prompt.encode("utf-8")) < bridge2.AGY_BYTE_CAP,
+          "step13: compressed prompt is under agy's cap",
+          str(len(prompt.encode("utf-8"))))
+    img_parts, _ = bridge2.plan_images(kept_msgs, "step13")
+    check(len(img_parts) == 1,
+          "step13: the newest message's image survives compression", str(len(img_parts)))
+
+
 def main() -> int:
     global MODEL
     line("BRIDGE  http://127.0.0.1:8790")
@@ -605,6 +900,12 @@ def main() -> int:
         ("step5", scenario_byte_wall_full),
         ("step6", scenario_byte_wall_incremental),
         ("step7", scenario_verification_unit),
+        ("step8", scenario_vision_blocking),
+        ("step9", scenario_vision_streaming),
+        ("step10", scenario_images_over_limit),
+        ("step11", scenario_incremental_with_image),
+        ("step12", scenario_byte_wall_with_image),
+        ("step13", scenario_image_unit),
     ):
         try:
             scenario()

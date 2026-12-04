@@ -106,6 +106,50 @@ print(r2.choices[0].message.content)
   没有 → `finish_reason="stop"`。`usage` 全 0（ACP 的 `usage_update` 只有 used/size，没有 token 数）。
 * 没活跃会话时发续轮 → HTTP **400**；握手/回合失败 → HTTP **502** 并杀掉 agy 进程。
 
+## 图片（视觉）通道
+
+OpenAI 消息里 `content` 数组中的 `image_url`（`data:` URL）**会真的送到模型**，不再被丢掉。最小用法：
+
+```python
+c.chat.completions.create(model=..., messages=[{"role": "user", "content": [
+    {"type": "text", "text": "这张图是什么颜色？只答颜色名。"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,<...>"}},
+]}])
+# -> "绿色"
+```
+
+实测结论（`probes/acp_probe4.py`，PNG 用 struct+zlib 手搓，无 PIL 依赖）：
+
+1. 被接受的 image part 就是 ACP v1 的**参考形态，一字不差**：
+   `{"type": "image", "data": "<base64>", "mimeType": "image/png"}`。
+   绿图答「绿色」、同形态红图答「红色」——颜色随图变，说明字节真的进了模型。
+   `mime_type` / `base64` / `source.base64` 等变体都会被拒，**别自己发挥**。
+2. 能力字段位置在 **`agentCapabilities.promptCapabilities`**（顶层没有）：
+   `{"image": true, "audio": false, "embeddedContext": true}`。
+3. **图片字节不计入 agy 的 ~170KB 文本墙**：50KB 文本 + 390KB base64 整条过去，尾部标记照常复述、
+   无 `<truncated`；对照组 283KB 纯文本当场被截。所以字节守卫的预算**只算文本**；
+   `IMAGES_COUNT_TOWARD_BYTE_WALL` 是"图片也计入"的预留开关（打开后图随消息一起丢，保最新）。
+
+投递规则：
+
+* **只支持 `data:` URL**；`http(s)://` 图片**不抓取**，压平文本里插 `[图片未转发：远程 URL]`。
+* prompt 数组 **text 在前、图在后**；压平文本里图片位置留 `[图片]` 占位（纯图消息也渲染成 block）。
+* `MAX_IMAGES_PER_REQUEST = 4`：超出的只带前 4 张 + `[还有 N 张图片超限未转发]`。
+* `MAX_IMAGE_BYTES = 4_000_000`（按 base64 串长度）：超大的丢弃 + `[图片过大未转发：X MB]`。
+* 全量/增量/续轮三条路径共用同一套解析；续轮通常没有图，解析对它是安全 no-op。
+* 日志：每次投递一行 `s<N> images: N parts, M bytes`；增量摘要天然兼容图片（哈希整个 content）。
+
+## 流式心跳（长回答不再被调用方掐死）
+
+流式仍然是"整轮缓冲后回放"（为了让验证墙/截断能返回真 HTTP 错误），但多了保活机制：
+
+* 前 **55 秒静默**——快速失败（验证墙实测 ~5 秒出结果）仍然拿到干净的 502；
+* 超过 55 秒的**长生成**：提前提交 SSE 头 + role 分块，然后**每 20 秒发一个空 delta 分块**。
+  调用方的分块空闲超时（DeepTutor 的 OpenAI 消费端实测 90 秒）只认"收到分块"，
+  空 delta 对任何 OpenAI 解析器都是零污染的续命信号——不再出现"90 秒没动静 → 放弃 → 重发"的
+  三重烧配额惨案（实测 2426 字答案全程心跳无中断）。
+* 已提交后发现错误：无法再改状态码，记日志并直接断流（SDK 侧表现为传输错误，而不是误导性回答）。
+
 ## 协议事实（照抄实测转录，别自己发挥）
 
 1. `agy` 启动命令 `agy acp`；stdin/stdout 换行分隔 JSON-RPC；stderr 并进 stdout，会有非 JSON 行（跳过）。
@@ -194,9 +238,9 @@ print(r2.choices[0].message.content)
   （`content` 不为 None），调用方自己决定要不要显示。
 * 续轮里如果模型用**完全相同的参数**再调一次同一个工具，桥会把它当新调用如实返回；
   目前只做「跨轮次重放」的去重，不做「同参数重复调用」的拦截。
-* 超时：握手 30s、单轮 300s。模型思考慢（尤其 high/xhigh）时 300s 可能偏紧，
-  改 `TURN_TIMEOUT` 即可；HTTP 客户端超时要给更大值。
-* 工具不支持 image/embedded context 回传（ACP 支持，但本桥只做文本）。
+* 超时：握手 30s、单轮 420s。模型思考慢（尤其 high/xhigh）时长轮靠流式心跳保活（见下）。
+* 图片通道只做 `data:` URL → ACP image part 这一段：远程 URL 不抓取；最多 4 张 / 单张 4MB；
+  audio 未实现；embeddedContext 仍未使用——只发 text 和 image 两种 part。
 * `mcp_stub` 只回哨兵文本、**不执行**任何东西——执行永远在调用方（DeepTutor）。
 * 增量投递依赖客户端"历史只追加不改写"。客户端一旦改写历史（编辑/回滚上一条消息、换 system
   prompt、把 content 从字符串改成数组），摘要就对不上，直接退回全量 + 压缩路径——正确但更贵

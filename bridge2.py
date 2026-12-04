@@ -55,6 +55,25 @@ Three consequences, implemented below:
      turn text become HTTP 502 with a machine-readable `error.type` instead of
      a plausible-looking answer.
 
+Image channel (measured 2026-12-04 by probes/acp_probe4.py, not guessed):
+
+  * agy advertises `initialize.result.agentCapabilities.promptCapabilities =
+    {"image": true, "audio": false, "embeddedContext": true}`.
+  * The accepted image part is exactly ACP v1's reference shape:
+        {"type": "image", "data": "<base64>", "mimeType": "image/png"}
+    A 64x64 solid-green PNG sent this way is answered "绿色"; the same shape
+    with a red PNG answers "红色", so the bytes really reach the model (a
+    merely-schema-accepted-but-ignored part would not flip the answer).
+  * Image base64 does NOT count toward the ~170 KB text wall: 50 KB of text +
+    one 390 KB base64 image (a 300 KB PNG) arrived intact (tail marker echoed,
+    no `<truncated`), while 283 KB of text *alone* came back truncated
+    (`<truncated 98658 bytes>`). So the prompt budget stays text-only; the
+    `IMAGES_COUNT_TOWARD_BYTE_WALL` switch flips it for a build that behaves
+    differently, and then the oldest images are dropped first.
+  * Only `data:` URLs can be forwarded. A remote `http(s)` image would have to
+    be fetched by the bridge, which it deliberately does not do: the flattened
+    text gets `[图片未转发：远程 URL]` instead.
+
 Stdlib only. One long-lived asyncio loop owns the single ACP session; HTTP
 threads submit coroutines into it and relay SSE for streaming requests.
 """
@@ -83,7 +102,14 @@ LOG_DIR = os.environ.get("DT_LOG_DIR") or os.path.join(BRIDGE_ROOT, "logs")
 LOG_PATH = os.path.join(LOG_DIR, "atg-bridge2.log")
 DEFAULT_MODEL = "gemini-4-neon-medium"
 HANDSHAKE_TIMEOUT = 30.0
-TURN_TIMEOUT = 300.0
+TURN_TIMEOUT = 420.0
+# Streaming was whole-turn buffered so verification walls can be a real 502,
+# but the caller's chunk-idle timeout (measured 90s on DeepTutor's OpenAI
+# consumer) aborts and retries any longer turn. Stay silent for a grace
+# window (fast failures keep their clean 502), then commit the SSE headers
+# and keep the consumer alive with empty-delta heartbeat chunks.
+HEARTBEAT_GRACE_SECONDS = 55.0
+HEARTBEAT_INTERVAL_SECONDS = 20.0
 FAILED_STOP_REASONS = frozenset({"refused", "refusal", "cancelled", "canceled"})
 READ_CHUNK_BYTES = 65536
 CALLS_FILE_SETTLE_SECONDS = 1.0
@@ -103,6 +129,29 @@ SYSTEM_BUDGET_BYTES = 20_000
 TAIL_BLOCK_MAX = 6
 #: Marker inserted where the middle of a compressed transcript was dropped.
 DROPPED_MARKER = "（中间部分历史已省略：此前 %d 条消息）"
+
+# -- images ----------------------------------------------------------------- #
+
+#: How many image parts one `session/prompt` may carry (the rest get a marker).
+MAX_IMAGES_PER_REQUEST = 4
+#: Per-image ceiling, measured on the base64 payload (the string that actually
+#: travels on the wire), so it is conservative by ~4/3 versus the decoded size.
+MAX_IMAGE_BYTES = 4_000_000
+#: Placeholder for a remote image URL: the bridge never fetches URLs.
+REMOTE_IMAGE_NOTE = "[图片未转发：远程 URL]"
+#: Placeholder left in the flattened text where a forwarded image sits.
+IMAGE_SLOT_MARK = "[图片]"
+#: Notice for an image that was rejected for its size.
+TOO_BIG_NOTE = "[图片过大未转发：%.1f MB]"
+#: Notice for images past MAX_IMAGES_PER_REQUEST.
+OVER_LIMIT_NOTE = "[还有 %d 张图片超限未转发]"
+#: Whether image base64 counts toward agy's ~170 KB text wall. Measured
+#: 2026-12-04 (probes/acp_probe4.py): it does NOT - 50 KB text + 390 KB of
+#: base64 arrived intact while 283 KB of text alone was truncated - so the
+#: budget below stays text-only. Flip this to True for a build that charges
+#: image bytes: the prompt budget then carries `len(base64)`, and the tail walk
+#: drops the OLDEST messages (and with them their images) first.
+IMAGES_COUNT_TOWARD_BYTE_WALL = False
 
 #: Appended to a fresh-conversation prompt when the request carried tools.
 TOOL_NOTE = (
@@ -253,12 +302,169 @@ def _content_text(value) -> str:
 TAIL_NOTE = "（请直接回答最后一个用户消息；上面的对话历史仅供参考。）"
 
 
+def parse_data_url(url: str) -> tuple[str, str] | None:
+    """`data:image/png;base64,AAAA` -> `("image/png", "AAAA")`, else None.
+
+    Only base64 data URLs are image payloads here. `data:` without `;base64`
+    (percent-encoded inline text) is not an image we can forward, and a
+    http(s) URL is never fetched - see `REMOTE_IMAGE_NOTE`.
+    """
+    if not isinstance(url, str):
+        return None
+    head, sep, payload = url.partition(",")
+    if not sep or not head.startswith("data:"):
+        return None
+    meta = head[len("data:"):]
+    fields = [f.strip() for f in meta.split(";") if f.strip()]
+    if not fields or "base64" not in [f.lower() for f in fields]:
+        return None
+    mime = fields[0].lower() if "/" in fields[0] else "image/png"
+    if not mime.startswith("image/"):
+        return None
+    payload = payload.strip()
+    if not payload:
+        return None
+    return mime, payload
+
+
+def _image_field(value) -> list[tuple[str, str, str]]:
+    """Images referenced by one OpenAI content field, in order.
+
+    Returns `(kind, payload, mimeType)` tuples where kind is `data` (payload is
+    the base64) or `remote` (payload is the URL). Purely read-only: the message
+    object is never modified, because `message_digest()` hashes `json(content)`
+    and the incremental path matches those digests exactly.
+    """
+    found: list[tuple[str, str, str]] = []
+    if not isinstance(value, list):
+        return found
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        kind = str(entry.get("type") or "")
+        url = ""
+        if kind in ("image_url", "input_image"):
+            image = entry.get("image_url")
+            if isinstance(image, dict):
+                url = str(image.get("url") or "")
+            elif isinstance(image, str):
+                url = image
+        elif kind == "image":
+            # Already ACP-shaped ({"type":"image","data":...,"mimeType":...}) or
+            # an Anthropic-shaped source: accept both, they cost nothing.
+            data = entry.get("data")
+            if isinstance(data, str):
+                url = "data:%s;base64,%s" % (
+                    str(entry.get("mimeType") or entry.get("mime_type") or "image/png"),
+                    data,
+                )
+            else:
+                source = entry.get("source")
+                if isinstance(source, dict) and isinstance(source.get("data"), str):
+                    url = "data:%s;base64,%s" % (
+                        str(source.get("media_type") or "image/png"), source["data"]
+                    )
+        if not url:
+            continue
+        if url.startswith(("http://", "https://", "//")):
+            found.append(("remote", url, ""))
+            continue
+        parsed = parse_data_url(url)
+        if parsed is None:
+            continue
+        found.append(("data", parsed[1], parsed[0]))
+    return found
+
+
+def _image_markers(value) -> list[str]:
+    """Text stand-ins for the images of one content field (order preserved).
+
+    A forwarded image becomes `[图片]` so the flattened transcript still shows
+    where it sat, and a remote URL becomes the explicit "not forwarded" line.
+    """
+    marks = []
+    for kind, _payload, _mime in _image_field(value):
+        marks.append(REMOTE_IMAGE_NOTE if kind == "remote" else IMAGE_SLOT_MARK)
+    return marks
+
+
+def count_images(messages: list[dict]) -> int:
+    """How many image parts a request carries (used for the chat log line)."""
+    total = 0
+    for msg in messages:
+        if isinstance(msg, dict):
+            total += len(_image_field(msg.get("content")))
+    return total
+
+
+def plan_images(messages: list[dict], where: str) -> tuple[list[dict], list[str]]:
+    """ACP image parts to attach for these messages, plus text notices.
+
+    Rules (each one is logged, because a silently dropped image is exactly the
+    bug this channel exists to fix):
+      * data URL only - a remote URL yields `[图片未转发：远程 URL]` in the text;
+      * more than MAX_IMAGE_BYTES (base64 length) -> the image is dropped and
+        `[图片过大未转发：X MB]` goes into the text;
+      * more than MAX_IMAGES_PER_REQUEST -> the first ones travel and
+        `[还有 N 张图片超限未转发]` goes into the text.
+    """
+    parts: list[dict] = []
+    notices: list[str] = []
+    remote = 0
+    rejected = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        for kind, payload, mime in _image_field(msg.get("content")):
+            if kind == "remote":
+                remote += 1
+                continue
+            size = len(payload)
+            if size > MAX_IMAGE_BYTES:
+                rejected += 1
+                notice = TOO_BIG_NOTE % (size / 1_000_000.0)
+                notices.append(notice)
+                log("%s image dropped (%.1f MB > %.1f MB cap): %s"
+                    % (where, size / 1_000_000.0, MAX_IMAGE_BYTES / 1_000_000.0, notice))
+                continue
+            parts.append({"type": "image", "data": payload, "mimeType": mime})
+    over = max(0, len(parts) - MAX_IMAGES_PER_REQUEST)
+    if over:
+        dropped = parts[MAX_IMAGES_PER_REQUEST:]
+        parts = parts[:MAX_IMAGES_PER_REQUEST]
+        notices.append(OVER_LIMIT_NOTE % over)
+        log("%s image limit: keeping %d of %d, dropped %d (%d b64 bytes each on average)"
+            % (where, MAX_IMAGES_PER_REQUEST, MAX_IMAGES_PER_REQUEST + over, over,
+               (sum(len(p["data"]) for p in dropped) // len(dropped)) if dropped else 0))
+    if remote:
+        log("%s %d remote image URL(s) not fetched -> %s" % (where, remote, REMOTE_IMAGE_NOTE))
+    if rejected or over:
+        log("%s image notices: %s" % (where, " | ".join(notices)))
+    return parts, notices
+
+
+def with_image_notices(text: str, notices: list[str]) -> str:
+    """Append the image notices the model must read (no-op when there are none)."""
+    if not notices:
+        return text
+    return text + "\n\n" + "\n".join(notices)
+
+
 def _render_block(msg: dict) -> str | None:
-    """One `[role] text` block, or None when the message carries no text."""
+    """One `[role] text` block, or None when the message carries no text.
+
+    Image stand-ins (`[图片]` / `[图片未转发：远程 URL]`) are appended to the
+    text, so a user message that is *only* an image still renders a block - the
+    model then knows an image sat there, which is what makes the attached image
+    part make sense in the transcript.
+    """
     role = str(msg.get("role") or "user")
     if role == "tool":
         return None  # tool results travel on the continuation path only
     content = _content_text(msg.get("content")).strip()
+    marks = _image_markers(msg.get("content"))
+    if marks:
+        content = "\n".join([content] + marks) if content else "\n".join(marks)
     if not content:
         return None
     if role == "system":
@@ -319,7 +525,12 @@ def build_budgeted_prompt(
       * the last user message is always kept whole - truncating the question
         is exactly the bug this function exists to prevent;
       * whatever was dropped in the middle becomes one marker line, so the
-        model knows it is reading a window rather than the whole story.
+        model knows it is reading a window rather than the whole story;
+      * images of a KEPT message still travel (their base64 is not charged to
+        the budget, per the probe); images of a dropped message go with it. If
+        `IMAGES_COUNT_TOWARD_BYTE_WALL` is flipped, each message's weight also
+        carries its image base64, and the tail walk therefore drops the OLDEST
+        images first - the newest ones survive.
     """
     notes = [TAIL_NOTE]
     if has_tools:
@@ -334,7 +545,13 @@ def build_budgeted_prompt(
         block = _render_block(msg)
         if not block:
             continue
-        items.append((idx, str(msg.get("role") or "user"), block, len(block.encode("utf-8"))))
+        weight = len(block.encode("utf-8"))
+        if IMAGES_COUNT_TOWARD_BYTE_WALL:
+            weight += sum(
+                len(payload) for kind, payload, _mime in _image_field(msg.get("content"))
+                if kind == "data"
+            )
+        items.append((idx, str(msg.get("role") or "user"), block, weight))
 
     head = [it for it in items if it[1] == "system"]
     rest = [it for it in items if it[1] != "system"]
@@ -885,11 +1102,25 @@ class AcpSession:
             % (self.index, entry["call_id"], name, tcid or "-",
                json.dumps(args, ensure_ascii=False)[:400]))
 
-    async def prompt(self, text: str, on_delta=None) -> dict:
-        """Send session/prompt and drain updates until the turn ends."""
+    async def prompt(self, text: str, on_delta=None, images: list[dict] | None = None) -> dict:
+        """Send session/prompt and drain updates until the turn ends.
+
+        `images` are ACP image parts (`{"type":"image","data":<b64>,
+        "mimeType":...}`, the shape probe4 verified). They are appended AFTER
+        the text part: the model reads the instruction first and then looks at
+        the picture, and a prompt of text-only parts keeps working exactly as
+        before when the list is empty.
+        """
+        parts: list[dict] = [{"type": "text", "text": text}]
+        if images:
+            parts.extend(images)
+            log("s%d images: %d parts, %d bytes"
+                % (self.index, len(images), sum(len(p.get("data") or "") for p in images)))
+        else:
+            log("s%d images: 0 parts, 0 bytes" % self.index)
         rid = await self._request("session/prompt", {
             "sessionId": self.sid,
-            "prompt": [{"type": "text", "text": text}],
+            "prompt": parts,
         })
         chunks: list[str] = []
         calls: list[dict] = []
@@ -1067,12 +1298,15 @@ def _submit(coro):
     return asyncio.run_coroutine_threadsafe(coro, _LOOP)
 
 
-async def _open_turn(req: dict, messages: list[dict], has_tools: bool) -> tuple[AcpSession, str]:
+async def _open_turn(
+    req: dict, messages: list[dict], has_tools: bool
+) -> tuple[AcpSession, str, list[dict]]:
     """Pick incremental delivery or a fresh full re-flatten, and guard bytes.
 
-    Returns the session to run the turn on and the exact prompt text. The
-    `delivered` bookkeeping is updated here, because it must reflect what was
-    really sent even if the turn later fails (the session is disposed then).
+    Returns the session to run the turn on, the exact prompt text and the image
+    parts to attach (already capped and filtered). The `delivered` bookkeeping
+    is updated here, because it must reflect what was really sent even if the
+    turn later fails (the session is disposed then).
     """
     current = STATE.session
     if current is not None and current.alive():
@@ -1111,12 +1345,20 @@ async def _open_turn(req: dict, messages: list[dict], has_tools: bool) -> tuple[
                         log("s%d system prompt changed -> re-delivering it with the delta"
                             % current.index)
                     prompt = flatten_messages(delta)
+                    img_parts, img_notices = plan_images(
+                        delta, "s%d incremental" % current.index)
+                    # Images of the delta travel with it (they are new to the
+                    # session's context); only when a build charges image bytes
+                    # to the wall does the incremental path need to weigh them.
                     pbytes = len(prompt.encode("utf-8"))
+                    if IMAGES_COUNT_TOWARD_BYTE_WALL:
+                        pbytes += sum(len(p.get("data") or "") for p in img_parts)
                     if pbytes <= PROMPT_BYTE_LIMIT:
+                        prompt = with_image_notices(prompt, img_notices)
                         current.extend_delivered(delta)
                         log("s%d incremental delta=%d msgs base=%d prompt_bytes=%d"
                             % (current.index, len(delta), base, pbytes))
-                        return current, prompt
+                        return current, prompt, img_parts
                     log("s%d incremental delta too big (%d bytes) -> full reflatten"
                         % (current.index, pbytes))
 
@@ -1129,8 +1371,15 @@ async def _open_turn(req: dict, messages: list[dict], has_tools: bool) -> tuple[
         prompt, dropped, sent = build_budgeted_prompt(messages, has_tools)
         log("s%d prompt compressed: %d bytes -> %d bytes (dropped %d msgs)"
             % (session.index, nbytes, len(prompt.encode("utf-8")), dropped))
+    # `sent` is exactly what entered the context, so it is also the set whose
+    # images travel: an image of a message dropped by the budget guard is gone
+    # on purpose, and the model sees the marker line instead.
+    img_parts, img_notices = plan_images(sent, "s%d full" % session.index)
+    prompt = with_image_notices(prompt, img_notices)
     session.reset_delivered(sent)
     pbytes = len(prompt.encode("utf-8"))
+    if IMAGES_COUNT_TOWARD_BYTE_WALL:
+        pbytes += sum(len(p.get("data") or "") for p in img_parts)
     if pbytes > AGY_BYTE_CAP:
         # Even after dropping the middle we are over the cap, which means the
         # *newest* message alone is too big. Sending it would only buy a
@@ -1140,9 +1389,9 @@ async def _open_turn(req: dict, messages: list[dict], has_tools: bool) -> tuple[
             "prompt is %d bytes after compression, above agy's ~%d byte cap; "
             "the newest user message alone is too large" % (pbytes, AGY_BYTE_CAP)
         )
-    log("s%d new session prompt_chars=%d bytes=%d tools=%d"
-        % (session.index, len(prompt), pbytes, len(req["tools"])))
-    return session, prompt
+    log("s%d new session prompt_chars=%d bytes=%d tools=%d images=%d"
+        % (session.index, len(prompt), pbytes, len(req["tools"]), len(img_parts)))
+    return session, prompt, img_parts
 
 
 async def process_chat(req: dict) -> dict:
@@ -1160,16 +1409,24 @@ async def process_chat(req: dict) -> dict:
                     "send the tool definitions again with a fresh request"
                 )
             prompt = build_continuation_prompt(messages, session.call_names.get)
+            # A tool round carries no images in practice, but the parse must be
+            # safe: if a client attaches one to a tool result it is forwarded
+            # instead of silently vanishing.
+            run = _trailing_tool_run(messages)
+            img_parts, img_notices = plan_images(
+                run, "s%d continuation" % session.index)
+            prompt = with_image_notices(prompt, img_notices)
             # The trailing assistant(tool_calls) + tool run has now entered the
             # ACP context, so it belongs in `delivered` for the next matching.
-            session.extend_delivered(_trailing_tool_run(messages))
-            log("s%d continuation prompt_chars=%d" % (session.index, len(prompt)))
+            session.extend_delivered(run)
+            log("s%d continuation prompt_chars=%d images=%d"
+                % (session.index, len(prompt), len(img_parts)))
         else:
-            session, prompt = await _open_turn(req, messages, has_tools)
+            session, prompt, img_parts = await _open_turn(req, messages, has_tools)
 
         on_delta = req.get("emit")
         try:
-            turn = await session.prompt(prompt, on_delta)
+            turn = await session.prompt(prompt, on_delta, img_parts)
         except asyncio.TimeoutError:
             await STATE.dispose()
             raise BridgeError("ACP turn timed out after %.0fs" % TURN_TIMEOUT)
@@ -1310,8 +1567,9 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         model = resolve_model(str(body.get("model") or ""))
         continuation = str((messages[-1] or {}).get("role") or "") == "tool"
-        log("chat kind=%s model=%s stream=%s tools=%d msgs=%d"
-            % ("continuation" if continuation else "new", model, stream, len(tools), len(messages)))
+        log("chat kind=%s model=%s stream=%s tools=%d msgs=%d images=%d"
+            % ("continuation" if continuation else "new", model, stream, len(tools),
+               len(messages), count_images(messages)))
 
         # Pre-flight so a stale continuation gets a real 400 instead of an SSE
         # frame over an already-committed stream.
@@ -1369,67 +1627,29 @@ class Handler(BaseHTTPRequestHandler):
 
         Correctness over latency: a verification wall or a `<truncated` marker
         must become an HTTP error, and an HTTP status cannot be changed once
-        the SSE headers are on the wire. So deltas are collected first and
-        replayed in order once the turn ended cleanly. The cost is that a
-        streamed answer arrives in one burst after the turn, not token by token.
+        the SSE headers are on the wire. So the turn runs silent for the first
+        HEARTBEAT_GRACE_SECONDS (fast failures - measured ~5s for the
+        verification wall - still get a clean 502). If the turn is still
+        running after the grace window - a genuinely long generation - the
+        headers are committed and an empty-delta heartbeat chunk is sent every
+        HEARTBEAT_INTERVAL_SECONDS so the caller's chunk-idle timeout (90s on
+        DeepTutor's OpenAI consumer) never fires mid-turn. Heartbeat deltas
+        carry no content and are ignored by every OpenAI parser. A failure
+        after commit cannot become a 502 anymore: it is logged and the stream
+        is closed without [DONE], which the SDK surfaces as a transport error.
         """
         buffered: list[str] = []
         result = None
         error = None
         err_type = "agy_error"
         code = 502
-        deadline = time.time() + TURN_TIMEOUT + 60
-        try:
-            while True:
-                try:
-                    kind, payload = out.get(timeout=0.25)
-                except queue.Empty:
-                    if future.done():
-                        break
-                    if time.time() > deadline:
-                        future.cancel()
-                        error = "bridge stream timed out"
-                        err_type = "agy_timeout"
-                        break
-                    continue
-                if kind == "delta" and payload:
-                    buffered.append(payload)
-        except (ConnectionAbortedError, BrokenPipeError):
-            future.cancel()
-            log("stream client aborted while buffering")
-            return
+        committed = False
+        started = time.time()
+        last_beat = started
+        deadline = started + TURN_TIMEOUT + 60
 
-        if error is None:
-            try:
-                result = future.result(timeout=30)
-            except concurrent.futures.TimeoutError:
-                error, err_type = "turn timed out in the bridge", "agy_timeout"
-            except NoActiveSession as exc:
-                error, err_type, code = str(exc), "agy_no_session", 400
-            except BridgeError as exc:
-                error = str(exc)
-                err_type = getattr(exc, "err_type", "agy_error")
-            except Exception as exc:  # noqa: BLE001
-                error = "bridge failure: %r" % (exc,)
-
-        if error is not None:
-            # Nothing has been written yet, so this is still a normal JSON reply.
-            self._send_error_json(code, error, err_type)
-            log("stream error: " + error[:300])
-            return
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        # Learned the hard way (v1): without explicit chunked framing +
-        # Connection: close, httpx/h11 yields zero frames for an HTTP/1.1 body.
-        self.send_header("Transfer-Encoding", "chunked")
-        self.send_header("Connection", "close")
-        self.close_connection = True
-        self.end_headers()
-
-        cid = "chatcmpl-agy2-" + str(int(time.time() * 1000))
-        created = int(time.time())
+        cid = "chatcmpl-agy2-" + str(int(started * 1000))
+        created = int(started)
 
         def chunk(delta: dict, finish=None) -> bytes:
             # SSE framing REQUIRES the "data: " prefix; the OpenAI SDK's SSE
@@ -1456,7 +1676,84 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
+            while True:
+                try:
+                    kind, payload = out.get(timeout=0.25)
+                except queue.Empty:
+                    if future.done():
+                        break
+                    now = time.time()
+                    if now > deadline:
+                        future.cancel()
+                        error = "bridge stream timed out"
+                        err_type = "agy_timeout"
+                        break
+                    if not committed and now - started > HEARTBEAT_GRACE_SECONDS:
+                        # The turn is long-lived; commit to the success path.
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        # Learned the hard way (v1): without explicit chunked
+                        # framing + Connection: close, httpx/h11 yields zero
+                        # frames for an HTTP/1.1 body.
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                        self.end_headers()
+                        send(chunk({"role": "assistant", "content": ""}))
+                        committed = True
+                        log("stream: turn >%.0fs, committed SSE early; heartbeats on"
+                            % HEARTBEAT_GRACE_SECONDS)
+                    if committed and now - last_beat > HEARTBEAT_INTERVAL_SECONDS:
+                        send(chunk({}))
+                        last_beat = now
+                    continue
+                if kind == "delta" and payload:
+                    buffered.append(payload)
+        except (ConnectionAbortedError, BrokenPipeError):
+            future.cancel()
+            log("stream client aborted while buffering"
+                + (" (committed)" if committed else ""))
+            return
+
+        if error is None:
+            try:
+                result = future.result(timeout=30)
+            except concurrent.futures.TimeoutError:
+                error, err_type = "turn timed out in the bridge", "agy_timeout"
+            except NoActiveSession as exc:
+                error, err_type, code = str(exc), "agy_no_session", 400
+            except BridgeError as exc:
+                error = str(exc)
+                err_type = getattr(exc, "err_type", "agy_error")
+            except Exception as exc:  # noqa: BLE001
+                error = "bridge failure: %r" % (exc,)
+
+        if error is not None:
+            if committed:
+                # Headers are already on the wire; a 502 is impossible now.
+                # Close without [DONE]: the SDK raises and the caller surfaces
+                # a provider transport error instead of a misleading answer.
+                log("stream error after commit: " + error[:300])
+                return
+            # Nothing has been written yet, so this is still a normal JSON reply.
+            self._send_error_json(code, error, err_type)
+            log("stream error: " + error[:300])
+            return
+
+        if not committed:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            # Learned the hard way (v1): without explicit chunked framing +
+            # Connection: close, httpx/h11 yields zero frames for an HTTP/1.1 body.
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
             send(chunk({"role": "assistant", "content": ""}))
+
+        try:
             for piece in buffered:
                 send(chunk({"content": piece}))
             calls = result["calls"] if result else []
@@ -1475,9 +1772,9 @@ class Handler(BaseHTTPRequestHandler):
             send(chunk({}, finish=result["finish"] if result else "stop"))
             send_done()
             if result:
-                log("stream done finish=%s calls=%d text_chars=%d buffered_chunks=%d"
+                log("stream done finish=%s calls=%d text_chars=%d buffered_chunks=%d%s"
                     % (result["finish"], len(result["calls"]), len(result["text"]),
-                       len(buffered)))
+                       len(buffered), " [committed]" if committed else ""))
         except (ConnectionAbortedError, BrokenPipeError):
             log("stream client aborted while writing tail")
 
@@ -1488,7 +1785,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     threading.Thread(target=_loop_runner, daemon=True, name="acp-loop").start()
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+
+    class _QuietServer(ThreadingHTTPServer):
+        # Port probes (connect + close without a request) used to dump a full
+        # ConnectionResetError traceback per probe. Log one line instead.
+        def handle_error(self, request, client_address):
+            log("http handler error: %r from %s"
+                % (sys.exc_info()[1], client_address))
+
+    server = _QuietServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
     log("bridge2 listening on 127.0.0.1:%d agy=%s python=%s stub=%s sessions=%s"
         % (PORT, AGY, PYTHON_EXE, MCP_STUB, SESSIONS_DIR))
