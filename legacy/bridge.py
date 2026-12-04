@@ -23,7 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 AGY = os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")
 PORT = 8787
-LOG_PATH = r"E:\DeepTutor\data\user\runtime\atg-bridge.log"
+_LEGACY_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.environ.get("DT_LOG_DIR") or os.path.join(_LEGACY_DIR, "logs")
+LOG_PATH = os.path.join(LOG_DIR, "atg-bridge.log")
 DEFAULT_MODEL = "gemini-4-neon-medium"
 REQUEST_TIMEOUT = 300
 

@@ -13,7 +13,9 @@ import sys
 import time
 
 AGY = os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")
-PY = r"E:\DeepTutor\.venv\Scripts\python.exe"
+# The MCP stub must run under an interpreter with a usable stdout; the one
+# running this probe always qualifies.
+PY = sys.executable
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "acp_probe.log")
 

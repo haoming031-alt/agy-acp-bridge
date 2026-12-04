@@ -1,8 +1,10 @@
-"""End-to-end acceptance test for the ACP bridge (v2, port 8790).
+"""End-to-end acceptance test for the ACP bridge (default port 8790).
 
-Run with the DeepTutor venv (it has the OpenAI SDK):
+Run with any Python that has the OpenAI SDK installed; the bridge must
+already be listening:
 
-    E:\\DeepTutor\\.venv\\Scripts\\python.exe E:\\DeepTutor\\atg-bridge\\v2\\test_e2e.py
+    python -u test_e2e.py
+    BRIDGE_BASE=http://127.0.0.1:8787/v1 python -u test_e2e.py
 
 Covers:
   1. plain chat, no tools            -> non-empty answer
@@ -57,17 +59,15 @@ TRUNC_BADGES = ("<truncated", "被截断", "截断")
 def resolve_log_path() -> str:
     """The bridge's log file.
 
-    Order matters: `DT_LOG_DIR` (what the launcher sets) first, then the
-    documented production location, and only then `atg-bridge\\logs` - that last
-    one is the fallback the bridge itself uses when nothing is configured, and a
-    stray file can exist there. Point `E2E_LOG` at it explicitly if you run the
-    bridge with a custom `DT_LOG_DIR` from another shell.
+    Order matters: `E2E_LOG` (explicit), then `DT_LOG_DIR` (what a launcher
+    typically sets), then the bridge's own default `<repo>/logs`. Point
+    `E2E_LOG` at it explicitly if you run the bridge with a custom
+    `DT_LOG_DIR` from another shell.
     """
     candidates = [
         os.environ.get("E2E_LOG") or "",
         os.path.join(os.environ.get("DT_LOG_DIR") or "", "atg-bridge2.log")
         if os.environ.get("DT_LOG_DIR") else "",
-        r"E:\DeepTutor\data\user\runtime\atg-bridge2.log",
         os.path.join(BRIDGE_ROOT, "logs", "atg-bridge2.log"),
     ]
     for cand in candidates:

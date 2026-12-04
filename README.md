@@ -26,27 +26,27 @@ DeepTutor / 任意 OpenAI 客户端
 | `test_e2e.py` | 端到端验收：无工具聊天 → 工具调用 + 续轮（非流式）→ 同样两条腿的流式版 → **增量投递 → 字节墙回归（全量/增量）→ 验证墙单元模拟**。需要 venv 里的 `openai` SDK。 |
 | `README.md` | 本文件。 |
 
-运行期产物（不在 v2 目录里，按任务约定）：
+运行期产物（按任务约定在 v2 目录之外，可用环境变量改位置）：
 
-* `E:\DeepTutor\atg-bridge\sessions\s<N>\`
+* `$env:ATG_SESSIONS_DIR`（默认 `<仓库>\sessions`）下每会话一个 `s<N>\` 目录
   * `tools.json` — 该会话请求带来的 OpenAI tools（`mcp_stub` 读它）
   * `tool_calls.jsonl` — 模型真实触发的每次 `tools/call`（权威参数来源）
   * `mcp.log` — MCP 侧收发流水
-* `E:\DeepTutor\data\user\runtime\atg-bridge2.log` — 桥的日志（沿用 v1 的 `log()` 风格）
+* `$env:DT_LOG_DIR`（默认 `<仓库>\logs`）下的 `atg-bridge2.log` — 桥的日志（沿用 v1 的 `log()` 风格）
 
 ## 起
 
 ```powershell
-# 前台（推荐调试时）
-E:\DeepTutor\.venv\Scripts\python.exe -u E:\DeepTutor\atg-bridge\v2\bridge2.py
+# 任何 Python 都行（bridge2 只用标准库），前台调试推荐 -u
+python -u bridge2.py
 
-# 或者用什么 python 都行（bridge2 只用标准库）
-python E:\DeepTutor\atg-bridge\v2\bridge2.py
+# 或者自定义端口
+$env:ATG_BRIDGE_PORT = "8787"; python -u bridge2.py
 ```
 
 启动日志里会出现 `bridge2 listening on 127.0.0.1:8790 agy=... python=... stub=...`。
 `python=` 是给 MCP 子进程用的解释器：优先 `$env:DT_PYTHON`，否则当前解释器
-（跳过 `pythonw.exe`，它没有可用 stdout），最后回退到 `E:\DeepTutor\.venv\Scripts\python.exe`。
+（跳过 `pythonw.exe`，它没有可用 stdout）。
 
 自检：
 
@@ -207,7 +207,8 @@ print(r2.choices[0].message.content)
 ## 测试
 
 ```powershell
-E:\DeepTutor\.venv\Scripts\python.exe -u E:\DeepTutor\atg-bridge\v2\test_e2e.py
+# 任何装有 openai SDK 的 Python 都行；测试桥需已在监听（默认 8790）
+python -u test_e2e.py
 # 可选：BRIDGE_BASE / E2E_MODEL / E2E_TIMEOUT / E2E_LOG 环境变量覆盖默认值
 ```
 
@@ -217,10 +218,22 @@ E:\DeepTutor\.venv\Scripts\python.exe -u E:\DeepTutor\atg-bridge\v2\test_e2e.py
 ⑥字节墙增量（同一份历史，第二问走 `incremental` 并复述成功）⑦验证墙/截断的单元级模拟
 （直接喂假回合文本给分类器，并证明流式路径在出结论前**没有写 SSE 头**）。
 
-`E2E_LOG` 默认按 `DT_LOG_DIR → atg-bridge\logs → E:\DeepTutor\data\user\runtime` 的顺序
-找 `atg-bridge2.log`；断言用的是"请求前后的日志增量"，所以和生产桥共用一个日志文件也不会误判。
+`E2E_LOG` 默认按 `E2E_LOG → DT_LOG_DIR → <本仓库>/logs` 的顺序找
+`atg-bridge2.log`；断言用的是"请求前后的日志增量"，所以和生产桥共用一个日志文件也不会误判。
 
-目录里还有两个**临时证据**文件（不属于交付接口，可随时删）：
+## Disclaimer & compliance
 
-* `_final_run.txt` — 最后一次全绿 e2e 的完整输出
-* `_wire_check.py` — 裸 socket 抓流式响应原始字节，验证 `data: ` 前缀 + chunked 分帧 + `0\r\n\r\n` 收尾
+This is an unofficial, personal-use community tool. It is not affiliated with or endorsed by Google.
+
+Google's updated Antigravity terms of service (2026-12-01, following the account-ban controversy) explicitly allow calling the unmodified Antigravity harness from third-party interfaces, and their developer advocate summarized the rules for using Antigravity from other tools as:
+
+> - Should not modify the harness or binary
+> - Only use ACP or headless CLI -p method
+> - Cannot use internal APIs
+> - Do not pool quota across accounts
+
+This bridge follows exactly that: it spawns the unmodified `agy acp` binary, speaks only ACP v1 (JSON-RPC) plus the documented `mcpServers` session parameter, never touches or extracts OAuth credentials, and binds to loopback for a single user. Do **not** use it to serve other people or resell access. If you want Google's own words: <https://antigravity.google/terms>.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
