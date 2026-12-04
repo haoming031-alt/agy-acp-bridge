@@ -1,120 +1,226 @@
-# agy-acp-bridge
+# atg-bridge v2 — ACP 版 OpenAI 兼容桥
 
-An **OpenAI-compatible** local bridge for Google's **Antigravity CLI (`agy`)**, built on the official **Agent Client Protocol (ACP)**.
+把本机已登录的 Antigravity CLI（`agy`）以 **ACP 协议** 驱动，对外暴露 OpenAI 兼容的
+`/v1/chat/completions`，并支持**完整的 function calling 往返**。
 
-It lets any OpenAI-API client — e.g. [DeepTutor](https://github.com/HKUDS/DeepTutor) as a custom provider — use the Gemini models behind your logged-in `agy` CLI, **with real function calling**: the client's tools are injected into the ACP session as MCP tools, the model calls them natively, the caller executes them, and results flow back into the same session.
+v1（`..\bridge.py`，端口 8787）走 headless `agy -p`，单次一问一答、**不能传工具**。
+v2 换个思路：`agy acp` 起来后，由**客户端**在 `session/new` 里注入一个 MCP 服务器，
+模型就把注入的工具当原生工具调用，参数原样回来。
 
 ```
-OpenAI client ──HTTP──▶ bridge ──ACP (JSON-RPC/stdio)──▶ agy acp ──▶ Gemini
-                          │            session/new(mcpServers=[stub])
-                          │            model: session/set_model
-                          └── tool_calls ◀── native mcp__<tool> calls
-                              role:"tool" continuation ──▶ result prompt
+DeepTutor / 任意 OpenAI 客户端
+        │  POST /v1/chat/completions  (tools=[...])
+        ▼
+   bridge2.py  ──spawn──►  agy acp  ──spawn──►  mcp_stub.py   (每会话一个)
+        ▲                    │                       │
+        │  session/update    │  tools/call           │ 记录到 tool_calls.jsonl
+        └── tool_calls ◄─────┘ ◄─── 哨兵文本 ────────┘   （真结果由调用方下一条给）
 ```
 
-## What it solves
+## 文件
 
-- No API key needed — reuses the local `agy` login (personal Google account).
-- Real tool calling through the ACP session, not prompt emulation for the *call* side.
-- `/v1/models` straight from `agy models`; per-request model selection.
-- Pure **Python stdlib**. One machine, one user, binds `127.0.0.1` only.
+| 文件 | 作用 |
+| --- | --- |
+| `mcp_stub.py` | 被 `agy` 拉起的 stdio MCP 服务器。把请求里的 OpenAI tools 转成 MCP `{name, description, inputSchema}`；每次 `tools/call` 追加一行 JSON 到 `tool_calls.jsonl`，然后回固定哨兵文本让模型**结束本轮**。纯标准库。 |
+| `bridge2.py` | HTTP 桥本体（端口 **8790**）：`GET /v1/models`、`POST /v1/chat/completions`（流式/非流式、tools/续轮）、单活跃 ACP 会话管理、帧循环、日志。纯标准库。 |
+| `test_e2e.py` | 端到端验收：无工具聊天 → 工具调用 + 续轮（非流式）→ 同样两条腿的流式版 → **增量投递 → 字节墙回归（全量/增量）→ 验证墙单元模拟**。需要 venv 里的 `openai` SDK。 |
+| `README.md` | 本文件。 |
 
-## Requirements
+运行期产物（不在 v2 目录里，按任务约定）：
 
-- Windows (tested) with `agy` CLI installed and signed in (`irm https://antigravity.google/cli/install.ps1 | iex`)
-- Python 3.10+ (any install; the bridge is stdlib-only)
+* `E:\DeepTutor\atg-bridge\sessions\s<N>\`
+  * `tools.json` — 该会话请求带来的 OpenAI tools（`mcp_stub` 读它）
+  * `tool_calls.jsonl` — 模型真实触发的每次 `tools/call`（权威参数来源）
+  * `mcp.log` — MCP 侧收发流水
+* `E:\DeepTutor\data\user\runtime\atg-bridge2.log` — 桥的日志（沿用 v1 的 `log()` 风格）
 
-## Run
+## 起
 
 ```powershell
-# defaults: port 8790, sessions/logs next to the script
-python bridge2.py
+# 前台（推荐调试时）
+E:\DeepTutor\.venv\Scripts\python.exe -u E:\DeepTutor\atg-bridge\v2\bridge2.py
 
-# override port / python / log dir / sessions dir
-$env:ATG_BRIDGE_PORT = "8787"
-$env:DT_PYTHON = "C:\path\to\python.exe"     # used to spawn the MCP stub
-$env:DT_LOG_DIR = "C:\path\to\logs"
-$env:ATG_SESSIONS_DIR = "C:\path\to\sessions"
-python bridge2.py
+# 或者用什么 python 都行（bridge2 只用标准库）
+python E:\DeepTutor\atg-bridge\v2\bridge2.py
 ```
 
-Use it from any OpenAI client:
+启动日志里会出现 `bridge2 listening on 127.0.0.1:8790 agy=... python=... stub=...`。
+`python=` 是给 MCP 子进程用的解释器：优先 `$env:DT_PYTHON`，否则当前解释器
+（跳过 `pythonw.exe`，它没有可用 stdout），最后回退到 `E:\DeepTutor\.venv\Scripts\python.exe`。
+
+自检：
+
+```powershell
+curl.exe http://127.0.0.1:8790/v1/models
+curl.exe http://127.0.0.1:8790/health
+```
+
+## 停
+
+* 前台跑：`Ctrl+C`（会顺手 `session/close` + terminate 掉 agy 子进程）。
+* 后台跑的：`Stop-Process -Id <pid>`；`agy.exe` 子进程会随 stdin 关闭自行退出。
+  真挂了的话：`Get-Process agy | Stop-Process`（注意别误杀 8787 那个 v1 桥，它也是 python）。
+
+端口只占 8790，**不动 8787**，也不读写 v1 的任何文件。
+
+## 用（OpenAI SDK）
 
 ```python
 from openai import OpenAI
 c = OpenAI(base_url="http://127.0.0.1:8790/v1", api_key="local-agy", timeout=420)
 
-r = c.chat.completions.create(
-    model="gemini-4-carbon-high",
-    messages=[{"role": "user", "content": "北京今天天气怎么样？"}],
-    tools=[{"type": "function", "function": {
+tools = [{
+    "type": "function",
+    "function": {
         "name": "get_weather",
-        "description": "Get current weather for a city",
+        "description": "查询城市实时天气",
         "parameters": {"type": "object",
                        "properties": {"city": {"type": "string"}},
                        "required": ["city"]},
-    }}],
-)
-# -> finish_reason="tool_calls", function get_weather({"city": "北京"})
+    },
+}]
 
-r2 = c.chat.completions.create(
-    model="gemini-4-carbon-high",
-    messages=[
-        {"role": "user", "content": "北京今天天气怎么样？"},
-        r.choices[0].message,
-        {"role": "tool", "tool_call_id": r.choices[0].message.tool_calls[0].id,
-         "content": "晴，25 度"},
-    ],
-)
-# -> final answer built on the tool result
+msgs = [{"role": "user", "content": "北京今天天气怎么样？"}]
+r = c.chat.completions.create(model="gemini-4-neon-low", messages=msgs, tools=tools)
+call = r.choices[0].message.tool_calls[0]          # id="call_1", name="get_weather"
+
+msgs += [
+    {"role": "assistant", "content": None,
+     "tool_calls": [{"id": call.id, "type": "function",
+                     "function": {"name": call.function.name,
+                                  "arguments": call.function.arguments}}]},
+    {"role": "tool", "tool_call_id": call.id, "name": "get_weather",
+     "content": "晴，25 度"},
+]
+r2 = c.chat.completions.create(model="gemini-4-neon-low", messages=msgs, tools=tools)
+print(r2.choices[0].message.content)
 ```
 
-Streaming (`stream=True`) is supported end-to-end, including `delta.tool_calls`.
+要点：
 
-## How it works (verified protocol facts)
+* 只要 `messages` **最后一条是 `role:"tool"`**，就是**续轮**（必须复用同一个桥进程里还活着的会话），
+  否则按**新会话**处理（会关掉旧 agy 进程）。
+* 续轮会把这批 `tool` 消息渲染成 `【工具结果：<name>】\n<content>`；`content` 可以是字符串，
+  也可以是 `[{"type":"text","text":...}]`。
+* 有工具调用 → `finish_reason="tool_calls"`，`id` 形如 `call_1`（`[a-zA-Z0-9_-]`）；
+  没有 → `finish_reason="stop"`。`usage` 全 0（ACP 的 `usage_update` 只有 used/size，没有 token 数）。
+* 没活跃会话时发续轮 → HTTP **400**；握手/回合失败 → HTTP **502** 并杀掉 agy 进程。
 
-All facts below were established with the probes in `probes/` against `agy` 1.5.x — see `probes/acp_probe*.py` for the raw transcripts.
+## 协议事实（照抄实测转录，别自己发挥）
 
-1. `initialize` `{protocolVersion: 1, clientCapabilities: {}}`
-2. `session/new` `{cwd, mcpServers: [...], modelId}` — agy **launches the injected MCP servers** and the model calls their tools natively (`mcp__<tool>`), with no permission prompt. Model ids come from `agy models` (e.g. `gemini-4-carbon-high`; base ids without the effort suffix also work).
-3. ⚠️ **`session/new`'s `modelId` is accepted but silently ignored** — the session stays on the default model. `session/set_model` `{sessionId, modelId}` is what actually switches it (confirmed by the `config_option_update` event and the model's own self-report). The bridge calls `set_model` right after `session/new`.
-4. `session/prompt` `{sessionId, prompt: [{type: "text", text}]}` → `session/update` notifications until the request's response arrives with `stopReason` (`end_turn` = ok; `refused`/`cancelled` = failure).
-   - `agent_message_chunk` → answer text
-   - `tool_call` / `tool_call_update` → `{toolCallId, name: "mcp__<tool>", args}` (args include an agy-injected `toolSummary` field that must be stripped)
-   - ⚠️ On continuation prompts agy **replays the previous turn's `tool_call` events** — the bridge dedupes by `toolCallId` and keeps a cursor over the per-session calls file, or the loop ping-pongs forever.
-5. Tool execution model: the stub MCP server returns a sentinel ("result comes in the next message, end your turn"), the bridge returns OpenAI `tool_calls`, **the caller executes the real tool**, and the `role: "tool"` messages of the next request are rendered into the continuation `session/prompt`.
+1. `agy` 启动命令 `agy acp`；stdin/stdout 换行分隔 JSON-RPC；stderr 并进 stdout，会有非 JSON 行（跳过）。
+2. 握手 `initialize {protocolVersion:1, clientCapabilities:{}}`。
+3. `session/new {cwd, mcpServers:[{command,args,env,cwd}], modelId}` → `sessionId` + 20 个模型。
+4. `session/prompt {sessionId, prompt:[{type:"text",text}]}`；回合以该请求的 **response** 结束，
+   `result.stopReason` 为 `end_turn` 算成功，`refused`/`cancelled` 算失败。
+5. update 分类：`agent_message_chunk`（`content.text`）、`tool_call` / `tool_call_update`
+   （`toolCallId`、`name="mcp__<tool>"`、`args`）、`usage_update` / `session_info_update` 等忽略。
+6. MCP 侧：`server/discover` → `{}`，`initialize` → 2025-06-18 握手，`tools/list`，`tools/call`。
+7. 注入的工具**不弹权限请求**；即便万一来了 `session/request_permission`，桥会挑
+   `allow_once/allow_always` 选项自动放行，不会挂住。
 
-## Repository layout
+## 踩过的坑（已写进代码）
 
-| Path | Purpose |
-|---|---|
-| `bridge2.py` | The OpenAI-compatible HTTP server + ACP client (stdlib only) |
-| `mcp_stub.py` | The stdio MCP server injected into each ACP session |
-| `test_e2e.py` | End-to-end acceptance: plain chat, tool call round-trip, streaming (uses `openai`) |
-| `probes/` | The one-off protocol probes that established the facts above |
-| `legacy/bridge.py` | v1: headless `agy -p` wrapper, no tool calling (kept for reference) |
+* SSE 每行必须 `data: ` 开头，否则 OpenAI SDK 的 SSE 解码器直接丢帧。
+* HTTP/1.1 流式必须**手写 chunked 分帧**（`hex\r\n payload \r\n`，收尾 `0\r\n\r\n`）+
+  `Connection: close`，否则 httpx/h11 一帧都不给。
+* 流式只发 `content` delta，不再额外发全文（会重复）。
+* `agy` 在**旧会话上发新 prompt 时会把上一轮的 `tool_call` update 重放一遍**——按
+  `toolCallId` 做**会话级去重**，不然续轮会凭空多出一个工具调用、把调用方带进死循环。
+* `tool_calls.jsonl` 每会话只追加不清空，所以要记 `calls_consumed` 游标，只取本轮新增的行。
+* `tool_call.args` 里会混进 `toolSummary`（agy 自己的展示字段），要剔除才是真的工具入参。
 
-## Limitations
+## 增量投递 / 字节墙 / 验证墙（2026-12-04）
 
-- One active ACP session at a time (new conversations replace the old one).
-- Tool results are delivered as continuation prompts (the sentinel pattern), not as native MCP results.
-- `usage` is zero-filled — ACP's `usage_update` only reports `used`/`size`.
-- Turns occasionally take 40s+ on high-effort models; give clients a ≥420s timeout.
-- Multimodal/image inputs are not forwarded.
+三条实测事实（都写进了 `bridge2.py` 的注释）：
 
-## Disclaimer & compliance
+1. **agy 对单条 `session/prompt` 有约 170KB（UTF-8 字节）硬上限**。超限时它把 prompt 尾部
+   截掉并插入字面标记 `<truncated N bytes>`，模型于是回答"你的消息被截断了"。
+   实测阶梯：40k 字符 OK；80k / 120k / 145k / 160k 字符全部截断（CJK 填充 ~2.6 字节/字符）。
+2. **账号需要验证时 agy 不会报错**，而是让模型回复含 `Verification Required` 的文本
+   （如 "⚠ Verification Required"）。旧行为把它当正常回答流回客户端，于是"账号被验证墙拦了"
+   被渲染成"你的消息被截断了"。
+3. **DeepTutor 每轮发全量消息列表**，并且有自己的窗口裁剪——前后两次请求的消息数可能不变
+   （旧的从头部被裁掉），所以"前缀完全一致"永远不成立，只能做**尾部块匹配**。
 
-This is an unofficial, personal-use community tool. It is not affiliated with or endorsed by Google.
+对应实现：
 
-Google's updated Antigravity terms of service (2026-12-01, following the account-ban controversy) explicitly allow calling the unmodified Antigravity harness from third-party interfaces, and their developer advocate summarized the rules for using Antigravity from other tools as:
+* **A. 增量投递**（治本）。每个 ACP 会话维护 `delivered`：已进入该会话上下文的消息摘要
+  `(role, sha1(json(content))[:12])`。非续轮请求先拿 `delivered` 最后至多 6 条，去新请求的
+  messages 里找它们作为**连续块**出现的位置（块可能因为头部裁剪而整体前移，任何位置都接受，
+  取**最后一个**命中 = 最小 delta）。命中 → 不建新会话，只把块之后的新增消息压平成
+  `[用户]/[助手]` 标签的 prompt 发出去（`role:"tool"` 排除，那条走续轮路径；assistant 文本保留）。
+  日志：命中 `s<N> incremental delta=K msgs base=L prompt_bytes=…`，未命中
+  `s<N> no-prefix-match -> full reflatten`。
+* **B. 字节守卫**（兜底）。走全量压平时，若 `len(prompt.encode('utf-8')) > 100_000`：
+  保留 system 消息内容 + 最近的若干条（预算 ~90KB），中间被丢掉的替换为一行
+  `（中间部分历史已省略：此前 N 条消息）`，**最后一条 user 消息永远完整保留**。
+  日志：`s<N> prompt compressed: X bytes -> Y bytes (dropped N msgs)`。
+  压完仍 >170KB（说明新消息本身就超限）→ 直接 502，不再让用户看"被截断"。
+  * **system 提示词改写会被发现**：命中的块会把 system 消息一起"藏"进历史里，所以增量路径
+    额外比对请求里的 system 摘要与会话当前 system 摘要；不一致就把新的 system 块**重新投递**
+    在 delta 前面（日志 `s<N> system prompt changed -> re-delivering it with the delta`），
+    避免模型拿着过期的规则回答。
+* **C. 明确报错**。回合结束后检查最终文本：含 `Verification Required`（不区分大小写）→
+  HTTP **502** `{"error":{"message":"Antigravity account verification required - open the agy
+  CLI and complete the verification in the browser","type":"agy_verification_required"}}`；
+  含 `<truncated` → HTTP **502** `type=agy_prompt_too_large`（`prompt exceeded agy byte cap`）。
 
-> - Should not modify the harness or binary
-> - Only use ACP or headless CLI -p method
-> - Cannot use internal APIs
-> - Do not pool quota across accounts
+### 什么时候会退回全量路径（块找不到）
 
-This bridge follows exactly that: it spawns the unmodified `agy acp` binary, speaks only ACP v1 (JSON-RPC) plus the documented `mcpServers` session parameter, never touches or extracts OAuth credentials, and binds to loopback for a single user. Do **not** use it to serve other people or resell access. If you want Google's own words: <https://antigravity.google/terms>.
+增量不命中就退回"新会话 + 全量压平（+ B 的守卫）"，以下任一条件成立即退回：
 
-## License
+1. `delivered` 为空（首个请求、会话刚重建）；
+2. `delivered` 的最后 6……1 条摘要在新 messages 里**都不构成连续块**——典型的：客户端换了
+   会话/清空了历史、DeepTutor 把最后几轮一起裁掉、客户端改写了历史（比如编辑了上一条消息、
+   换了 system prompt）、消息内容被重新序列化过（`content` 从字符串变成 `[{type:text,text}]`）；
+3. 块匹配上了但**块后面没有新增消息**（纯粹的重复请求）；
+4. 新增部分本身压平后仍 > 100KB（增量也要过守卫）；
+5. 模型变了或工具集合变了（会话是按旧的 model/tools 建的，只能重建）；
+6. 当前没有活着的会话（上次失败被 dispose 了）。
 
-MIT
+### 流式为验证检测付出的代价
+
+流式路径改成**先整轮缓冲、再一次性发 SSE**：因为在 SSE 头写出去之后就没法再把状态码改成
+502 了，而"验证墙"/"截断标记"必须是一个真的 HTTP 错误。收益是正确性（客户端拿到 502 而不是
+一段像模像样的假回答）；代价是**流式退化成"回合结束后一次性吐出所有 delta"**，不再逐字出现，
+首字延迟 ≈ 整轮耗时。不命中错误时 delta 的顺序和内容与逐字流完全一致。
+
+## 已知限制
+
+* **一次只有一个活跃会话**（ACP 本身是单子进程模型）。并发/多会话场景下，新请求会关掉旧会话，
+  旧会话上未完成的续轮会拿到 400。
+* 模型偶尔会先输出一句「正在调用工具…」再调工具：这种文本会随 `tool_calls` 一起返回
+  （`content` 不为 None），调用方自己决定要不要显示。
+* 续轮里如果模型用**完全相同的参数**再调一次同一个工具，桥会把它当新调用如实返回；
+  目前只做「跨轮次重放」的去重，不做「同参数重复调用」的拦截。
+* 超时：握手 30s、单轮 300s。模型思考慢（尤其 high/xhigh）时 300s 可能偏紧，
+  改 `TURN_TIMEOUT` 即可；HTTP 客户端超时要给更大值。
+* 工具不支持 image/embedded context 回传（ACP 支持，但本桥只做文本）。
+* `mcp_stub` 只回哨兵文本、**不执行**任何东西——执行永远在调用方（DeepTutor）。
+* 增量投递依赖客户端"历史只追加不改写"。客户端一旦改写历史（编辑/回滚上一条消息、换 system
+  prompt、把 content 从字符串改成数组），摘要就对不上，直接退回全量 + 压缩路径——正确但更贵
+  （一次全量请求 + 重建会话）。见上文"什么时候会退回全量路径"。
+* 压缩后的 prompt 会**丢掉中间那段历史**：模型知道被丢了（有一行标记），但它确实看不到那些
+  内容。想避免这件事，就靠增量路径，别让会话一路长到 150k 字符。
+
+## 测试
+
+```powershell
+E:\DeepTutor\.venv\Scripts\python.exe -u E:\DeepTutor\atg-bridge\v2\test_e2e.py
+# 可选：BRIDGE_BASE / E2E_MODEL / E2E_TIMEOUT / E2E_LOG 环境变量覆盖默认值
+```
+
+七步：①无工具聊天 ②工具往返 ③流式工具往返 ④增量投递（三问，第 2、3 问必须走
+`incremental`，且分别答"小明""小红"）⑤字节墙全量（~150k 字符历史 → 日志出现
+`prompt compressed`，模型仍复述出 `MARKER-TAIL-9Q7`，答案里不许出现 `截断`/`<truncated`）
+⑥字节墙增量（同一份历史，第二问走 `incremental` 并复述成功）⑦验证墙/截断的单元级模拟
+（直接喂假回合文本给分类器，并证明流式路径在出结论前**没有写 SSE 头**）。
+
+`E2E_LOG` 默认按 `DT_LOG_DIR → atg-bridge\logs → E:\DeepTutor\data\user\runtime` 的顺序
+找 `atg-bridge2.log`；断言用的是"请求前后的日志增量"，所以和生产桥共用一个日志文件也不会误判。
+
+目录里还有两个**临时证据**文件（不属于交付接口，可随时删）：
+
+* `_final_run.txt` — 最后一次全绿 e2e 的完整输出
+* `_wire_check.py` — 裸 socket 抓流式响应原始字节，验证 `data: ` 前缀 + chunked 分帧 + `0\r\n\r\n` 收尾

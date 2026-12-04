@@ -21,6 +21,40 @@ Wire facts taken verbatim from verified transcripts, not invented:
     ends with the *response* to session/prompt (result.stopReason).
   * stderr is merged into stdout and carries non-JSON chatter -> skipped.
 
+Wire facts added after the 2026-12-04 experiments (measured, not guessed):
+
+  * agy hard-caps ONE `session/prompt` at about 170 KB of UTF-8 *bytes*. Past
+    that it chops the prompt tail and inserts the literal marker
+    `<truncated N bytes>`, so the model ends up telling the user "your message
+    was truncated". The ladder that was actually measured: 40k chars fine;
+    80k / 120k / 145k / 160k chars all truncated (CJK filler ~2.6 bytes/char).
+  * When the Google account behind agy needs verification, agy does not fail
+    the turn: it makes the model answer with text containing
+    `Verification Required` (e.g. "⚠ Verification Required"). That text used to
+    stream out as a normal answer, which is how one user got an account-wall
+    reply rendered as "your message was truncated".
+  * DeepTutor re-sends the WHOLE message list every turn and trims its own
+    window, so two consecutive requests can carry the SAME message count with
+    the head shifted (old messages dropped from the front). A "the prefix is
+    identical" test therefore never matches; only tail-block matching works.
+
+Three consequences, implemented below:
+
+  A. incremental delivery (`AcpSession.delivered`) - every session remembers
+     `(role, sha1(json(content))[:12])` for the messages already living in the
+     ACP context. A non-continuation request first tries to find the last
+     <= TAIL_BLOCK_MAX of those digests as a *contiguous block* anywhere in the
+     new message list; on a hit no new session is created and only the messages
+     after that block are flattened into a prompt. This is the real fix for the
+     byte wall: a long conversation stops re-flattening itself.
+  B. byte guard (`PROMPT_BYTE_LIMIT`) - a full re-flatten above 100 KB is
+     compressed (system content + newest messages within ~90 KB, the dropped
+     middle becomes one marker line, the last user message always kept whole),
+     so the full path can never reach the wall either.
+  C. explicit errors - `Verification Required` and `<truncated` in the FINAL
+     turn text become HTTP 502 with a machine-readable `error.type` instead of
+     a plausible-looking answer.
+
 Stdlib only. One long-lived asyncio loop owns the single ACP session; HTTP
 threads submit coroutines into it and relay SSE for streaming requests.
 """
@@ -29,6 +63,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import os
 import queue
@@ -52,6 +87,22 @@ TURN_TIMEOUT = 300.0
 FAILED_STOP_REASONS = frozenset({"refused", "refusal", "cancelled", "canceled"})
 READ_CHUNK_BYTES = 65536
 CALLS_FILE_SETTLE_SECONDS = 1.0
+
+#: agy's measured hard cap for one session/prompt, in UTF-8 bytes. Crossing it
+#: makes agy cut the tail and insert `<truncated N bytes>` into the prompt.
+AGY_BYTE_CAP = 170_000
+#: A full re-flatten above this many bytes is compressed before it is sent
+#: (well below the cap so the "keep the last user message whole" rule still
+#: has room to work).
+PROMPT_BYTE_LIMIT = 100_000
+#: Budget for the compressed prompt: system blocks + newest messages.
+PROMPT_TARGET_BYTES = 90_000
+#: Ceiling for what the system messages may eat of that budget.
+SYSTEM_BUDGET_BYTES = 20_000
+#: How many trailing `delivered` digests are tried as an incremental block.
+TAIL_BLOCK_MAX = 6
+#: Marker inserted where the middle of a compressed transcript was dropped.
+DROPPED_MARKER = "（中间部分历史已省略：此前 %d 条消息）"
 
 #: Appended to a fresh-conversation prompt when the request carried tools.
 TOOL_NOTE = (
@@ -198,25 +249,35 @@ def _content_text(value) -> str:
     return ""
 
 
+#: Tail instruction appended to every flattened transcript.
+TAIL_NOTE = "（请直接回答最后一个用户消息；上面的对话历史仅供参考。）"
+
+
+def _render_block(msg: dict) -> str | None:
+    """One `[role] text` block, or None when the message carries no text."""
+    role = str(msg.get("role") or "user")
+    if role == "tool":
+        return None  # tool results travel on the continuation path only
+    content = _content_text(msg.get("content")).strip()
+    if not content:
+        return None
+    if role == "system":
+        return "[系统指令] " + content
+    if role == "assistant":
+        return "[助手] " + content
+    return "[用户] " + content
+
+
 def flatten_messages(messages: list[dict]) -> str:
     """v1-style transcript flatten: labelled blocks, history is context only."""
     parts = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        role = str(msg.get("role") or "user")
-        if role == "tool":
-            continue
-        content = _content_text(msg.get("content")).strip()
-        if not content:
-            continue
-        if role == "system":
-            parts.append("[系统指令] " + content)
-        elif role == "assistant":
-            parts.append("[助手] " + content)
-        else:
-            parts.append("[用户] " + content)
-    parts.append("（请直接回答最后一个用户消息；上面的对话历史仅供参考。）")
+        block = _render_block(msg)
+        if block:
+            parts.append(block)
+    parts.append(TAIL_NOTE)
     return "\n\n".join(parts)
 
 
@@ -225,6 +286,82 @@ def build_new_prompt(messages: list[dict], has_tools: bool) -> str:
     if has_tools:
         prompt += "\n\n" + TOOL_NOTE
     return prompt
+
+
+def _trim_head(head: list[tuple], budget: int) -> list[tuple]:
+    """Keep every system block but shrink them proportionally under `budget`."""
+    share = max(200, budget // max(1, len(head)))
+    trimmed = []
+    for idx, role, block, nbytes in head:
+        if nbytes <= share:
+            trimmed.append((idx, role, block, nbytes))
+            continue
+        # Cut on the *character* side of the byte budget so the result stays
+        # valid UTF-8; the marker tells the model something was removed.
+        cut = share // 3
+        short = block[:cut] + "\n…（系统消息过长，其余部分已省略）"
+        trimmed.append((idx, role, short, len(short.encode("utf-8"))))
+    return trimmed
+
+
+def build_budgeted_prompt(
+    messages: list[dict], has_tools: bool, budget: int = PROMPT_TARGET_BYTES
+) -> tuple[str, int, list[dict]]:
+    """Last-resort flatten that always fits: head system + newest messages.
+
+    Returns `(prompt, dropped_message_count, kept_messages)`; `kept_messages`
+    is exactly what entered the ACP context, so it is also what must go into
+    `AcpSession.delivered`.
+
+    Rules (they are what makes the result *correct*, not merely small):
+      * system blocks keep their content (they carry the operator's rules);
+      * the newest messages win, walked in from the tail;
+      * the last user message is always kept whole - truncating the question
+        is exactly the bug this function exists to prevent;
+      * whatever was dropped in the middle becomes one marker line, so the
+        model knows it is reading a window rather than the whole story.
+    """
+    notes = [TAIL_NOTE]
+    if has_tools:
+        notes.insert(0, TOOL_NOTE)
+    note_text = "\n\n".join(notes)
+    reserve = len(note_text.encode("utf-8")) + 240  # marker line + separators
+
+    items: list[tuple[int, str, str, int]] = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        block = _render_block(msg)
+        if not block:
+            continue
+        items.append((idx, str(msg.get("role") or "user"), block, len(block.encode("utf-8"))))
+
+    head = [it for it in items if it[1] == "system"]
+    rest = [it for it in items if it[1] != "system"]
+    if sum(it[3] for it in head) > SYSTEM_BUDGET_BYTES:
+        head = _trim_head(head, SYSTEM_BUDGET_BYTES)
+    used = sum(it[3] for it in head) + reserve
+
+    last_user = max((i for i, it in enumerate(rest) if it[1] == "user"), default=len(rest) - 1)
+    window: list[tuple[int, str, str, int]] = []
+    for i in range(len(rest) - 1, -1, -1):
+        it = rest[i]
+        if i >= last_user or used + it[3] <= budget:
+            window.append(it)
+            used += it[3]
+        else:
+            break
+    window.reverse()
+
+    kept_idx = {it[0] for it in head} | {it[0] for it in window}
+    dropped = len(messages) - len(kept_idx)
+    pieces = [it[2] for it in head]
+    if dropped:
+        pieces.append(DROPPED_MARKER % dropped)
+    pieces.extend(it[2] for it in window)
+    pieces.append(note_text)
+    kept_messages = [messages[i] for i in sorted(kept_idx) if isinstance(messages[i], dict)]
+    return "\n\n".join(pieces), dropped, kept_messages
 
 
 def build_continuation_prompt(messages: list[dict], name_for) -> str:
@@ -255,9 +392,119 @@ def build_continuation_prompt(messages: list[dict], name_for) -> str:
 class BridgeError(Exception):
     """Anything that must surface to the client as HTTP 502."""
 
+    err_type = "agy_error"
+
 
 class NoActiveSession(BridgeError):
     """A tool continuation arrived with no ACP session to continue (HTTP 400)."""
+
+
+class VerificationWall(BridgeError):
+    """agy asked for Google-account verification instead of answering."""
+
+    err_type = "agy_verification_required"
+
+
+class PromptTooLarge(BridgeError):
+    """The prompt (or the model's own answer) blew agy's byte cap."""
+
+    err_type = "agy_prompt_too_large"
+
+
+def turn_text_error(text: str) -> tuple[str, str] | None:
+    """Classify a finished turn's final text; None means it is a real answer.
+
+    Both shapes below must become a hard HTTP error, never a normal answer:
+    the user cannot tell a verification wall or a truncated prompt from the
+    model's own words, and the measured failure was exactly that - the model
+    answering "your message was truncated" to an account-verification wall.
+    """
+    lowered = (text or "").lower()
+    if "verification required" in lowered:
+        return (
+            "agy_verification_required",
+            "Antigravity account verification required - open the agy CLI and "
+            "complete the verification in the browser",
+        )
+    if "<truncated" in lowered:
+        return (
+            "agy_prompt_too_large",
+            "prompt exceeded agy byte cap (agy inserted a <truncated ...> marker)",
+        )
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# incremental delivery: message digests + tail-block matching
+# --------------------------------------------------------------------------- #
+
+def message_digest(msg: dict) -> tuple[str, str]:
+    """`(role, sha1(json(content))[:12])` for one OpenAI message.
+
+    `tool_calls` is folded into the hashed payload as well: an assistant
+    message that only carries tool calls has `content == None`, so a
+    content-only digest would hash every such message to the same value and
+    make a tail-block match ambiguous.
+    """
+    role = str(msg.get("role") or "user")
+    payload: dict = {"content": msg.get("content")}
+    calls = msg.get("tool_calls")
+    if calls:
+        payload["tool_calls"] = calls
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        raw = repr(payload)
+    return (role, hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:12])
+
+
+def digest_messages(messages: list[dict]) -> list[tuple[str, str]]:
+    """Digests for a list, keeping positions aligned with `messages`."""
+    return [
+        message_digest(m) if isinstance(m, dict) else ("?", "?") for m in messages
+    ]
+
+
+def _find_block_last(haystack: list[tuple[str, str]], block: list[tuple[str, str]]) -> int | None:
+    """Index of the LAST occurrence of `block` as a contiguous run, or None."""
+    k = len(block)
+    if k == 0 or k > len(haystack):
+        return None
+    for start in range(len(haystack) - k, -1, -1):
+        if haystack[start:start + k] == block:
+            return start
+    return None
+
+
+def _trailing_tool_run(messages: list[dict]) -> list[dict]:
+    """The trailing `assistant(tool_calls)` + `tool` run of a continuation."""
+    run: list[dict] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            break
+        role = str(msg.get("role") or "")
+        if role == "tool" or (role == "assistant" and msg.get("tool_calls")):
+            run.append(msg)
+            continue
+        break
+    run.reverse()
+    return run
+
+
+def _tool_signature(tools: list[dict]) -> tuple[str, ...]:
+    """Sorted tool names; incremental reuse is only safe when they match."""
+    names = []
+    for item in tools or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        name = ""
+        if isinstance(fn, dict):
+            name = str(fn.get("name") or "")
+        if not name:
+            name = str(item.get("name") or "")
+        names.append(name)
+    return tuple(sorted(names))
 
 
 def _is_response(frame: dict, request_id: int) -> bool:
@@ -341,6 +588,16 @@ class AcpSession:
         self.seen_call_ids: set[str] = set()
         # Rows of tool_calls.jsonl already handed to the caller in earlier turns.
         self.calls_consumed = 0
+        # (role, sha1) digests of the messages that already live in this ACP
+        # session's context, in delivery order. The tail of this list is what a
+        # follow-up request is matched against, so a growing conversation never
+        # has to re-flatten itself (and never hits agy's ~170 KB prompt cap).
+        self.delivered: list[tuple[str, str]] = []
+        # The system digests the model is currently running on. Kept apart from
+        # `delivered` because a client that rewrites its system prompt (a new
+        # date, a new tool list) must not be silently ignored - the delta has to
+        # carry the new system block, and this is how we notice.
+        self.system_sig: list[tuple[str, str]] = []
         self.started_at = 0.0
 
     # -- plumbing --------------------------------------------------------- #
@@ -539,6 +796,50 @@ class AcpSession:
         self.sid = ""
         log("s%d agy acp closed (rc=%s)" % (self.index, proc.returncode))
 
+    # -- incremental delivery bookkeeping ---------------------------------- #
+
+    def reset_delivered(self, messages: list[dict]) -> None:
+        """Context was rebuilt from scratch: remember exactly what was sent."""
+        self.delivered = digest_messages(
+            [m for m in messages if isinstance(m, dict)]
+        )
+        self.system_sig = [d for d in self.delivered if d[0] == "system"]
+
+    def extend_delivered(self, messages: list[dict]) -> None:
+        """Append messages that just entered the context (delta / tool round).
+
+        A repeated tail is ignored: agy replays `tool_call` updates and a client
+        may re-send an identical continuation, and neither adds context.
+        """
+        new = digest_messages([m for m in messages if isinstance(m, dict)])
+        if not new:
+            return
+        n = len(new)
+        if len(self.delivered) >= n and self.delivered[-n:] == new:
+            return
+        self.delivered.extend(new)
+        system_now = [d for d in new if d[0] == "system"]
+        if system_now:
+            self.system_sig = system_now
+
+    def match_tail(self, messages: list[dict]) -> int | None:
+        """Index in `messages` just past the longest delivered tail block.
+
+        DeepTutor re-sends the whole list every turn and trims its own window,
+        so the already-delivered block can sit anywhere in the new list (often
+        shifted left because older messages fell off the head). We therefore
+        search the whole list and take the LAST hit - the smallest delta wins.
+        """
+        if not self.delivered or not messages:
+            return None
+        haystack = digest_messages(messages)
+        for k in range(min(TAIL_BLOCK_MAX, len(self.delivered)), 0, -1):
+            block = self.delivered[-k:]
+            pos = _find_block_last(haystack, block)
+            if pos is not None:
+                return pos + k
+        return None
+
     # -- one turn --------------------------------------------------------- #
 
     def _record_call(self, update: dict, calls: list[dict], seen: dict) -> None:
@@ -714,6 +1015,8 @@ class Manager:
         session = self.session
         self.session = None
         if session is not None:
+            # The context dies with the process, so its digest list must too.
+            session.delivered.clear()
             try:
                 await session.close()
             except Exception as exc:  # noqa: BLE001
@@ -764,12 +1067,91 @@ def _submit(coro):
     return asyncio.run_coroutine_threadsafe(coro, _LOOP)
 
 
+async def _open_turn(req: dict, messages: list[dict], has_tools: bool) -> tuple[AcpSession, str]:
+    """Pick incremental delivery or a fresh full re-flatten, and guard bytes.
+
+    Returns the session to run the turn on and the exact prompt text. The
+    `delivered` bookkeeping is updated here, because it must reflect what was
+    really sent even if the turn later fails (the session is disposed then).
+    """
+    current = STATE.session
+    if current is not None and current.alive():
+        if current.model != req["model"]:
+            log("s%d model changed (%s -> %s) -> full reflatten"
+                % (current.index, current.model, req["model"]))
+        elif _tool_signature(current.tools) != _tool_signature(req["tools"]):
+            log("s%d tool set changed -> full reflatten" % current.index)
+        else:
+            base = current.match_tail(messages)
+            if base is None:
+                log("s%d no-prefix-match -> full reflatten" % current.index)
+            else:
+                # role:"tool" is deliberately excluded: tool results reach the
+                # model through the continuation path, which renders them as
+                # 【工具结果：...】 blocks. Assistant text is kept so the model
+                # still sees its own previous answer in order.
+                delta = [
+                    m for m in messages[base:]
+                    if isinstance(m, dict) and str(m.get("role") or "") != "tool"
+                ]
+                if not delta:
+                    log("s%d tail block matched but delta is empty -> full reflatten"
+                        % current.index)
+                else:
+                    # A rewritten system prompt (new date, new tool list, edited
+                    # rules) would otherwise be lost: the matched block hides it
+                    # in the history. Re-deliver it in front of the delta.
+                    system_now = [
+                        m for m in messages
+                        if isinstance(m, dict) and str(m.get("role") or "") == "system"
+                    ]
+                    if system_now and \
+                            [message_digest(m) for m in system_now] != current.system_sig:
+                        delta = system_now + delta
+                        log("s%d system prompt changed -> re-delivering it with the delta"
+                            % current.index)
+                    prompt = flatten_messages(delta)
+                    pbytes = len(prompt.encode("utf-8"))
+                    if pbytes <= PROMPT_BYTE_LIMIT:
+                        current.extend_delivered(delta)
+                        log("s%d incremental delta=%d msgs base=%d prompt_bytes=%d"
+                            % (current.index, len(delta), base, pbytes))
+                        return current, prompt
+                    log("s%d incremental delta too big (%d bytes) -> full reflatten"
+                        % (current.index, pbytes))
+
+    session = await STATE.create(req["model"], req["tools"])
+    prompt = build_new_prompt(messages, has_tools)
+    nbytes = len(prompt.encode("utf-8"))
+    sent = [m for m in messages
+            if isinstance(m, dict) and str(m.get("role") or "") != "tool"]
+    if nbytes > PROMPT_BYTE_LIMIT:
+        prompt, dropped, sent = build_budgeted_prompt(messages, has_tools)
+        log("s%d prompt compressed: %d bytes -> %d bytes (dropped %d msgs)"
+            % (session.index, nbytes, len(prompt.encode("utf-8")), dropped))
+    session.reset_delivered(sent)
+    pbytes = len(prompt.encode("utf-8"))
+    if pbytes > AGY_BYTE_CAP:
+        # Even after dropping the middle we are over the cap, which means the
+        # *newest* message alone is too big. Sending it would only buy a
+        # `<truncated N bytes>` marker and a confused user.
+        await STATE.dispose()
+        raise PromptTooLarge(
+            "prompt is %d bytes after compression, above agy's ~%d byte cap; "
+            "the newest user message alone is too large" % (pbytes, AGY_BYTE_CAP)
+        )
+    log("s%d new session prompt_chars=%d bytes=%d tools=%d"
+        % (session.index, len(prompt), pbytes, len(req["tools"])))
+    return session, prompt
+
+
 async def process_chat(req: dict) -> dict:
     """Serialize one chat request; returns the OpenAI-shaped result payload."""
     lock = await _lock()
     async with lock:
         started = time.time()
         messages = req["messages"]
+        has_tools = bool(req["tools"])
         if req["continuation"]:
             session = STATE.session
             if session is None or not session.alive():
@@ -778,12 +1160,12 @@ async def process_chat(req: dict) -> dict:
                     "send the tool definitions again with a fresh request"
                 )
             prompt = build_continuation_prompt(messages, session.call_names.get)
+            # The trailing assistant(tool_calls) + tool run has now entered the
+            # ACP context, so it belongs in `delivered` for the next matching.
+            session.extend_delivered(_trailing_tool_run(messages))
             log("s%d continuation prompt_chars=%d" % (session.index, len(prompt)))
         else:
-            session = await STATE.create(req["model"], req["tools"])
-            prompt = build_new_prompt(messages, bool(req["tools"]))
-            log("s%d new session prompt_chars=%d tools=%d"
-                % (session.index, len(prompt), len(req["tools"])))
+            session, prompt = await _open_turn(req, messages, has_tools)
 
         on_delta = req.get("emit")
         try:
@@ -808,6 +1190,21 @@ async def process_chat(req: dict) -> dict:
         log("s%d turn done stop=%s calls=%d text_chars=%d elapsed=%.1fs sid=%s"
             % (session.index, stop_reason or "?", len(calls), len(text),
                time.time() - started, session.sid))
+
+        problem = turn_text_error(text)
+        if problem is not None:
+            err_type, message = problem
+            if err_type == "agy_verification_required":
+                log("s%d verification wall detected: final text mentions "
+                    "'Verification Required'" % session.index)
+                pending_error: BridgeError = VerificationWall(message)
+            else:
+                log("s%d truncated marker in final text -> prompt exceeded the "
+                    "agy byte cap (the guard under-estimated)" % session.index)
+                pending_error = PromptTooLarge(message)
+            await STATE.dispose()
+            raise pending_error
+
         return {
             "text": text,
             "calls": calls,
@@ -862,9 +1259,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_error_json(self, code: int, message: str) -> None:
-        log("http %d %s" % (code, message[:300]))
-        self._send_json(code, {"error": {"message": message, "type": "agy_error"}})
+    def _send_error_json(self, code: int, message: str, err_type: str = "agy_error") -> None:
+        log("http %d %s [%s]" % (code, message[:300], err_type))
+        self._send_json(code, {"error": {"message": message, "type": err_type}})
 
     # -- GET -------------------------------------------------------------- #
 
@@ -952,13 +1349,13 @@ class Handler(BaseHTTPRequestHandler):
             result = future.result(timeout=TURN_TIMEOUT + 60)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._send_error_json(502, "turn timed out in the bridge")
+            self._send_error_json(502, "turn timed out in the bridge", "agy_timeout")
             return
         except NoActiveSession as exc:
-            self._send_error_json(400, str(exc))
+            self._send_error_json(400, str(exc), "agy_no_session")
             return
         except BridgeError as exc:
-            self._send_error_json(502, str(exc))
+            self._send_error_json(502, str(exc), getattr(exc, "err_type", "agy_error"))
             return
         except Exception as exc:  # noqa: BLE001
             self._send_error_json(502, "bridge failure: %r" % (exc,))
@@ -968,6 +1365,59 @@ class Handler(BaseHTTPRequestHandler):
     # -- streaming -------------------------------------------------------- #
 
     def _stream(self, future, out: queue.Queue, model: str) -> None:
+        """Buffer the whole turn, then emit SSE - or a real 502.
+
+        Correctness over latency: a verification wall or a `<truncated` marker
+        must become an HTTP error, and an HTTP status cannot be changed once
+        the SSE headers are on the wire. So deltas are collected first and
+        replayed in order once the turn ended cleanly. The cost is that a
+        streamed answer arrives in one burst after the turn, not token by token.
+        """
+        buffered: list[str] = []
+        result = None
+        error = None
+        err_type = "agy_error"
+        code = 502
+        deadline = time.time() + TURN_TIMEOUT + 60
+        try:
+            while True:
+                try:
+                    kind, payload = out.get(timeout=0.25)
+                except queue.Empty:
+                    if future.done():
+                        break
+                    if time.time() > deadline:
+                        future.cancel()
+                        error = "bridge stream timed out"
+                        err_type = "agy_timeout"
+                        break
+                    continue
+                if kind == "delta" and payload:
+                    buffered.append(payload)
+        except (ConnectionAbortedError, BrokenPipeError):
+            future.cancel()
+            log("stream client aborted while buffering")
+            return
+
+        if error is None:
+            try:
+                result = future.result(timeout=30)
+            except concurrent.futures.TimeoutError:
+                error, err_type = "turn timed out in the bridge", "agy_timeout"
+            except NoActiveSession as exc:
+                error, err_type, code = str(exc), "agy_no_session", 400
+            except BridgeError as exc:
+                error = str(exc)
+                err_type = getattr(exc, "err_type", "agy_error")
+            except Exception as exc:  # noqa: BLE001
+                error = "bridge failure: %r" % (exc,)
+
+        if error is not None:
+            # Nothing has been written yet, so this is still a normal JSON reply.
+            self._send_error_json(code, error, err_type)
+            log("stream error: " + error[:300])
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1005,49 +1455,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
 
-        result = None
-        error = None
-        deadline = time.time() + TURN_TIMEOUT + 60
         try:
             send(chunk({"role": "assistant", "content": ""}))
-            # Deltas are pushed by the coroutine; the turn is over once the
-            # future is done and nothing is left in the queue.
-            while True:
-                try:
-                    kind, payload = out.get(timeout=0.25)
-                except queue.Empty:
-                    if future.done():
-                        break
-                    if time.time() > deadline:
-                        error = "bridge stream timed out"
-                        break
-                    continue
-                if kind == "delta":
-                    if payload:
-                        send(chunk({"content": payload}))
-                    continue
-            try:
-                result = future.result(timeout=30)
-            except BridgeError as exc:
-                error = str(exc)
-            except concurrent.futures.TimeoutError:
-                error = "turn timed out in the bridge"
-            except Exception as exc:  # noqa: BLE001
-                error = "bridge failure: %r" % (exc,)
-        except (ConnectionAbortedError, BrokenPipeError):
-            future.cancel()
-            log("stream client aborted")
-            return
-
-        try:
-            if error is not None:
-                send(("data: "
-                      + json.dumps({"error": {"message": error, "type": "agy_error"}},
-                                   ensure_ascii=False)
-                      + "\n\n").encode("utf-8"))
-                send_done()
-                log("stream error: " + error[:300])
-                return
+            for piece in buffered:
+                send(chunk({"content": piece}))
             calls = result["calls"] if result else []
             for index, call in enumerate(calls):
                 send(chunk({
@@ -1064,8 +1475,9 @@ class Handler(BaseHTTPRequestHandler):
             send(chunk({}, finish=result["finish"] if result else "stop"))
             send_done()
             if result:
-                log("stream done finish=%s calls=%d text_chars=%d"
-                    % (result["finish"], len(result["calls"]), len(result["text"])))
+                log("stream done finish=%s calls=%d text_chars=%d buffered_chunks=%d"
+                    % (result["finish"], len(result["calls"]), len(result["text"]),
+                       len(buffered)))
         except (ConnectionAbortedError, BrokenPipeError):
             log("stream client aborted while writing tail")
 
